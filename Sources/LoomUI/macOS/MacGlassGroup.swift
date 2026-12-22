@@ -1,6 +1,22 @@
 import AppKit
 import LoomCore
 
+private struct MacGlassLayerTree: GlassLayerTree {
+    func children(of node: CALayer) -> [CALayer] { node.sublayers ?? [] }
+    func frame(of node: CALayer, in root: CALayer) -> CGRect { node.convert(node.bounds, to: root) }
+    func isHidden(_ node: CALayer) -> Bool { node.isHidden }
+    func isContainer(_ node: CALayer) -> Bool { node is LoomLayer }
+    func clips(_ node: CALayer) -> Bool { node.masksToBounds }
+    func isDescendant(_ node: CALayer, of ancestor: CALayer) -> Bool { node.isDescendant(of: ancestor) }
+
+    func draws(_ x: CALayer) -> Bool {
+        guard x is LoomLayer else { return true }
+        if x.contents != nil || x.borderWidth > 0 || x.shadowOpacity > 0 { return true }
+        if let bg = x.backgroundColor, bg.alpha > 0 { return true }
+        return false
+    }
+}
+
 final class LoomGlassTier {
     let host = LoomGlassHostView(frame: .zero)
     let group: LoomHostedGlassGroup
@@ -39,14 +55,6 @@ final class LoomHostedGlassGroupSlot {
     var blends: Bool { spacing > 0 }
 
     func beginMembershipWalk() { membershipWalks += 1 }
-}
-
-struct LoomBlendingGlassRole: Equatable {
-    let isBoundary: Bool
-    let isBlocked: Bool
-    let hasGlass: Bool
-    let isInteractive: Bool
-    let paintsBetweenMembers: Bool
 }
 
 final class LoomBlendingGlassContext {
@@ -248,8 +256,7 @@ extension Renderer {
 
     func enclosingPooledGlassGroup(_ e: Element, _ l: LoomLayer, _ v: Value) -> LoomHostedGlassGroupSlot? {
         guard !liveGlassGroups.isEmpty else { return nil }
-        if LoomSurfaceValues.field(v, "clip")?.isTruthy == true || LoomGlassTouch.isInteractive(e) { return nil }
-        if case .record = e.style.mask { return nil }
+        guard GlassGroupLayout.canPool(e, backdrop: v) else { return nil }
         var p = e.parent
         var depth = 0
         while let x = p, depth < 64 {
@@ -273,12 +280,7 @@ extension Renderer {
         guard let o = m.owner, let gl = tier.owner?.layer else { return nil }
         if tier.owner?.blends == true { return snap(Self.unpressedGlassFrame(o, in: gl)) }
         let frame = o.convert(o.bounds, to: gl)
-        let scale = m.placementPressScale
-        guard scale != 1 else { return frame }
-        let anchor = m.placementPressAnchor
-        return CGRect(x: anchor.x + (frame.minX - anchor.x) * scale,
-                      y: anchor.y + (frame.minY - anchor.y) * scale,
-                      width: frame.width * scale, height: frame.height * scale)
+        return GlassGroupLayout.scaled(frame, around: m.placementPressAnchor, by: m.placementPressScale)
     }
 
     static func unpressedGlassFrame(_ layer: CALayer, in group: CALayer) -> CGRect {
@@ -300,38 +302,13 @@ extension Renderer {
         return source === group ? frame : source.convert(frame, to: group)
     }
 
-    private static func draws(_ x: CALayer) -> Bool {
-        guard x is LoomLayer else { return true }
-        if x.contents != nil || x.borderWidth > 0 || x.shadowOpacity > 0 { return true }
-        if let bg = x.backgroundColor, bg.alpha > 0 { return true }
-        return false
-    }
-
     func glassOccluded(_ target: CALayer, frame f: CGRect, in gl: CALayer, tiers: [LoomGlassTier]) -> Bool {
         var hosts = Set<ObjectIdentifier>(), members = Set<ObjectIdentifier>()
         for t in tiers {
             if let hl = t.host.layer { hosts.insert(ObjectIdentifier(hl)) }
             for m in t.members { if let o = m.owner { members.insert(ObjectIdentifier(o)) } }
         }
-        var done = false, hit = false
-        func visit(_ x: CALayer) {
-            if done || hit { return }
-            if x === target { done = true; return }
-            if x.isHidden || hosts.contains(ObjectIdentifier(x)) { return }
-            let r = x.convert(x.bounds, to: gl)
-            if !members.contains(ObjectIdentifier(x)), Renderer.draws(x), r.intersects(f) { hit = true; return }
-            guard x is LoomLayer else { return }
-            if x.masksToBounds, !r.intersects(f), !target.isDescendant(of: x) { return }
-            for s in x.sublayers ?? [] {
-                visit(s)
-                if done || hit { return }
-            }
-        }
-        for s in gl.sublayers ?? [] {
-            visit(s)
-            if done || hit { break }
-        }
-        return hit || !done
+        return MacGlassLayerTree().occluded(target, frame: f, in: gl, hosts: hosts, members: members)
     }
 
     func joinGlassGroup(_ slot: LoomHostedGlassSlot, _ g: LoomHostedGlassGroupSlot, owner l: LoomLayer) -> LoomGlassTier? {
@@ -345,8 +322,7 @@ extension Renderer {
             chosen = g.tiers.first
         } else {
             let f = l.convert(l.bounds, to: gl)
-            let gap = g.spacing + 0.5
-            for tier in g.tiers where !tier.members.contains(where: { !$0.placed.isNull && $0.placed.insetBy(dx: -gap, dy: -gap).intersects(f) }) {
+            for tier in g.tiers where !tier.members.contains(where: { GlassGroupLayout.conflicts($0.placed, with: f, spacing: g.spacing) }) {
                 chosen = tier
                 break
             }
@@ -443,18 +419,6 @@ extension Renderer {
     }
 
     private func blendingGlassRole(_ e: Element) -> LoomBlendingGlassRole {
-        let s = e.style
-        let glass = LoomSurfaceValues.field(s.backdrop, "material")?.text == "glass"
-        let clipsGlass = glass && LoomSurfaceValues.field(s.backdrop, "clip")?.isTruthy == true
-        let drawnCornersClip = LoomCornerRadii(s.corners, fallback: s.cornerRadius)?.drawn == true
-        let keyframes = s.keyframes?.values
-        let hasMotionKeyframes = keyframes.map { tracks in
-            tracks["opacity"] != nil || tracks["scale"] != nil || tracks["scaleX"] != nil ||
-                tracks["scaleY"] != nil || tracks["rotation"] != nil || tracks["x"] != nil || tracks["y"] != nil
-        } ?? false
-        let hasBackgroundKeyframes = s.keyframes?.colors["background"] != nil
-        let hasBlurKeyframes = keyframes?["blur"] != nil
-        let hasShadowKeyframes = keyframes?["shadowOpacity"] != nil
         let declaresBackground: Bool
         if let document = (hostView as? LoomView)?.runtime.document,
            document.nodes.indices.contains(Int(e.node)) {
@@ -463,26 +427,9 @@ extension Renderer {
         } else {
             declaresBackground = false
         }
-        let isBlocked = s.hidden || s.clip || drawnCornersClip || clipsGlass ||
-            s.mask != .null || s.maskContent || s.shader != .null ||
-            s.opacity < 1 || hasMotionKeyframes ||
-            s.scale != 1 || s.scaleX != 1 || s.scaleY != 1 || s.rotation != 0 ||
-            s.rotation3D != .null || s.transform != .null || s.anchor != .null || s.cube != .null ||
-            declaresBackground || s.background != nil || s.hoverColor != nil || s.pressColor != nil || hasBackgroundKeyframes ||
-            s.gradient != .null || (!glass && s.backdrop != .null) || s.blur != 0 || hasBlurKeyframes || !s.blend.isEmpty ||
-            s.borderWidth != 0 || s.borderSides != .null || s.dash != .null || s.stroke != .null ||
-            s.shadow != 0 || s.shadowStyle != .null || hasShadowKeyframes ||
-            s.rasterize != .null || s.particles != .null || s.replicate != .null || !s.pathData.isEmpty ||
-            s.aboveNatives || s.belowNatives || raised[ObjectIdentifier(e)] != nil || lowered[ObjectIdentifier(e)] != nil || scrollRaised[ObjectIdentifier(e)] != nil || lifted === e ||
-            s.physics != .null || s.body != .null ||
-            e.kind.isScroll || e.kind == .list || e.kind == .hlist || s.pager || e.kind == .particles
-        let paintsBetweenMembers: Bool
-        switch e.kind {
-        case .rect, .circle, .divider, .image, .svg: paintsBetweenMembers = true
-        default: paintsBetweenMembers = false
-        }
-        return LoomBlendingGlassRole(isBoundary: s.glassGroup >= 0, isBlocked: isBlocked,
-                                    hasGlass: glass, isInteractive: LoomGlassTouch.isInteractive(e), paintsBetweenMembers: paintsBetweenMembers)
+        let id = ObjectIdentifier(e)
+        return LoomBlendingGlassRole.resolve(e, declaresBackground: declaresBackground,
+                                             stacked: raised[id] != nil || lowered[id] != nil || scrollRaised[id] != nil || lifted === e)
     }
 
     func nearestBlendingGlassGroup(_ e: Element) -> LoomHostedGlassGroupSlot? {
@@ -500,7 +447,7 @@ extension Renderer {
     func observeBlendingGlassChange(_ e: Element, structureChanged: Bool = false) {
         guard blendingGlassGroupCount > 0, composer == nil else { return }
         let cached = blendingGlassContexts.object(forKey: e)
-        if cached == nil, isPlainGlassGroupLeaf(e) { return }
+        if cached == nil, GlassGroupLayout.isPlainGlassGroupLeaf(e) { return }
         let previous = cached.flatMap { $0.group?.membershipWalks == $0.walk ? $0 : nil }
         let group = nearestBlendingGlassGroup(e)
         if previous?.group !== group { previous?.group?.membershipDirty = true }
@@ -523,10 +470,6 @@ extension Renderer {
         }
     }
 
-    private func isPlainGlassGroupLeaf(_ e: Element) -> Bool {
-        !e.kind.isTransparent && e.children.isEmpty && e.style.backdrop == .null && e.style.glassGroup < 0
-    }
-
     private func reconcileBlendingGlass(_ group: LoomHostedGlassGroupSlot) {
         group.membershipDirty = false
         guard let layer = group.layer, let owner = layer.owner, owner.renderObject === layer else { return }
@@ -534,7 +477,7 @@ extension Renderer {
         if composer == nil {
             group.beginMembershipWalk()
             func visit(_ e: Element, blocked: Bool) {
-                if isPlainGlassGroupLeaf(e) {
+                if GlassGroupLayout.isPlainGlassGroupLeaf(e) {
                     blendingGlassContexts.removeObject(forKey: e)
                     return
                 }
@@ -545,7 +488,7 @@ extension Renderer {
                 let member = !blocked && !role.isBlocked && role.hasGlass && layer?.owner === e ? layer?.surface?.hostedGlass : nil
                 if let member { ordered.append(member) }
                 if role.isBoundary { return }
-                let blocksChildren = blocked || role.isBlocked || role.isInteractive || role.paintsBetweenMembers || (role.hasGlass && member == nil)
+                let blocksChildren = role.blocksChildren(blocked: blocked, joined: member != nil)
                 for child in e.children { visit(child, blocked: blocksChildren) }
             }
             for child in owner.children { visit(child, blocked: false) }
@@ -789,8 +732,11 @@ extension Renderer {
                     anchor = modelAnchor
                     frame = member.placed
                 }
-                target.m41 += (target.m11 - 1) * (frame.midX - anchor.x)
-                target.m42 += (target.m22 - 1) * (frame.midY - anchor.y)
+                let offset = GlassMediaPlacement.offset(at: CGPoint(x: frame.midX, y: frame.midY), center: anchor,
+                                                        scale: CGSize(width: target.m11, height: target.m22),
+                                                        translation: CGPoint(x: target.m41, y: target.m42))
+                target.m41 = offset.x
+                target.m42 = offset.y
             }
             guard !CATransform3DEqualToTransform(member.pressTransform ?? CATransform3DIdentity, target) else { continue }
             member.pressTransform = released ? nil : target

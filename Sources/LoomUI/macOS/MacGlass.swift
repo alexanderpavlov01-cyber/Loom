@@ -9,12 +9,6 @@ final class LoomGlassOutlineMask: CAShapeLayer {
     override func action(forKey event: String) -> CAAction? { NSNull() }
 }
 
-struct LoomGlassKey: Hashable {
-    let dark: Bool
-    let tint: [CGFloat]
-    var shaped = false
-}
-
 enum LoomGlassTemplates {
     static let side: CGFloat = 64
     static var cache: [LoomGlassKey: Data] = [:]
@@ -135,13 +129,8 @@ final class LoomGlass {
         }
     }
 
-    static func metrics(_ size: CGSize) -> (bleed: CGFloat, refraction: CGFloat, refractionHeight: CGFloat) {
-        let s = min(size.width, size.height)
-        return (s * 0.35, -min(s / 2, 60), min(s / 4, 20))
-    }
-
     func layout(size: CGSize, radius: CGFloat, curve: LoomCurve?) {
-        let r = max(0, min(radius, min(size.width, size.height) / 2))
+        let r = GlassStyle.clampedRadius(radius, size: size)
         guard size != self.size || r != self.radius else { return }
         let fromSize = self.size, fromRadius = self.radius
         let animate = curve != nil && fromSize != .zero
@@ -171,9 +160,9 @@ final class LoomGlass {
             l.cornerRadius = r
         }
         if let b = backdrop {
-            let m = LoomGlass.metrics(size)
+            let m = GlassStyle.metrics(size)
             let values: [(String, CGFloat)] = [("inputBleedAmount", m.bleed), ("inputBleedHeight", m.bleed), ("inputInnerRefractionAmount", m.refraction), ("inputInnerRefractionHeight", m.refractionHeight)]
-            let old = animate ? LoomGlass.metrics(fromSize) : m
+            let old = animate ? GlassStyle.metrics(fromSize) : m
             let oldValues: [CGFloat] = [old.bleed, old.bleed, old.refraction, old.refractionHeight]
             for (i, (name, v)) in values.enumerated() {
                 let path = "filters.glassBackground.\(name)"
@@ -347,35 +336,16 @@ final class LoomHostedGlassSlot {
 
 extension Renderer {
     static func glassSpec(_ v: Value, _ e: Element, theme: LoomTheme) -> LoomGlassSpec {
-        let radius = LoomSurfaceValues.number(v, "radius", "cornerRadius", default: e.style.cornerRadius > 0 ? e.style.cornerRadius : 16)
-        var spec = LoomGlassSpec(radius: radius)
-        let alpha = LoomSurfaceValues.field(v, "tintAlpha")?.asDouble
-        if LoomSurfaceValues.field(v, "customTint")?.isTruthy == true, let t = LoomSurfaceValues.field(v, "tint"), t != .null {
-            spec.tint = glassTint(t, theme: theme)
-            spec.tintAlpha = CGFloat(alpha ?? 0.3)
-            spec.customTint = true
-        } else if let t = LoomSurfaceValues.field(v, "tint"), t != .null {
-            var tint = glassTint(t, theme: theme)
-            if let a = alpha { tint = tint.copy(alpha: CGFloat(a)) ?? tint }
-            spec.tint = tint
-        } else {
-            spec.tintAlpha = CGFloat(alpha ?? 0.3)
-        }
-        switch LoomSurfaceValues.field(v, "appearance")?.text {
-        case "dark": spec.appearance = "dark"
-        case "light": spec.appearance = "light"
-        case "chrome": spec.appearance = Renderer.lightness(theme.color(.token("background"), default: "background")) < 0.5 ? "dark" : "light"
-        default: spec.appearance = nil
-        }
-        if let shadow = LoomSurfaceValues.field(v, "shadow"), shadow != .null { spec.shadow = shadow.isTruthy }
-        if let border = LoomSurfaceValues.field(v, "border"), border != .null { spec.border = border.isTruthy }
-        if LoomSurfaceValues.field(v, "forceBlur")?.isTruthy == true { spec.forceBlur = true }
-        return spec
+        let style = GlassStyle(v, cornerRadius: e.style.cornerRadius)
+        let appearance = style.hostedAppearance(backgroundLightness: lightness(theme.color(.token("background"), default: "background")))
+        var tint = style.tint.map { glassTint($0, theme: theme) }
+        if !style.customTint, let alpha = style.alpha { tint = tint?.copy(alpha: alpha) ?? tint }
+        return LoomGlassSpec(radius: style.radius, tint: tint, tintAlpha: style.customTint || tint == nil ? style.alpha ?? 0.3 : 0.3,
+                             appearance: appearance, shadow: style.shadow, border: style.border, forceBlur: style.forceBlur, customTint: style.customTint)
     }
 
     static func glassTint(_ t: Value, theme: LoomTheme) -> CGColor {
-        if let list = t.asList, list.count == 3 || list.count == 4 {
-            let c = list.map { CGFloat(max(0, min(1, $0.asDouble ?? 0))) }
+        if let c = GlassStyle.components(t) {
             return CGColor.loomSRGB(red: c[0], green: c[1], blue: c[2], alpha: c.count == 4 ? c[3] : 1)
         }
         return theme.color(ColorRef(t), default: "card")
@@ -482,7 +452,7 @@ extension Renderer {
             let morphs = resized && slot.size != .zero && l.animating
             if morphs, !e.style.pathData.isEmpty, let curve = l.curve {
                 let current = slot.heldSize ?? slot.size
-                let held = CGSize(width: max(current.width, size.width), height: max(current.height, size.height))
+                let held = GlassStyle.heldSize(current, target: size)
                 slot.glass.update(spec, size: held, transition: nil)
                 slot.heldSize = held == size ? nil : held
                 if held != size { settleHeldGlass(slot, owner: l, after: curve.delay + curve.duration) }
@@ -623,17 +593,18 @@ extension Renderer {
             l.surface?.hostedGlass = nil
         }
         let dark: Bool
-        switch LoomSurfaceValues.field(v, "appearance")?.text {
+        let style = GlassStyle(v, cornerRadius: e.style.cornerRadius)
+        switch style.appearance {
         case "dark": dark = true
         case "light": dark = false
         default: dark = theme.isDark
         }
         var tint: CGColor
-        if let t = LoomSurfaceValues.field(v, "tint"), t != .null {
+        if let t = style.tint {
             tint = Renderer.glassTint(t, theme: theme)
-            if let a = LoomSurfaceValues.field(v, "tintAlpha")?.asDouble { tint = tint.copy(alpha: CGFloat(a)) ?? tint }
+            if let a = style.alpha { tint = tint.copy(alpha: a) ?? tint }
         } else {
-            let a = LoomSurfaceValues.field(v, "tintAlpha")?.asDouble ?? 0.3
+            let a = style.alpha ?? 0.3
             let base = theme.color(ColorRef(.string("card")), default: "card")
             tint = base.copy(alpha: CGFloat(a)) ?? base
         }
@@ -656,8 +627,7 @@ extension Renderer {
         }
         if g.root.superlayer !== l { l.insertSublayer(g.root, at: 0) }
         g.configure(key: key, tint: tint, border: border)
-        let radius = LoomSurfaceValues.number(v, "radius", "cornerRadius", default: e.style.cornerRadius > 0 ? e.style.cornerRadius : 16)
-        g.layout(size: l.bounds.size, radius: radius, curve: l.animating ? l.curve : nil)
+        g.layout(size: l.bounds.size, radius: style.radius, curve: l.animating ? l.curve : nil)
         shapeGlass(g.root, l, e)
         g.outline((g.root.mask as? LoomGlassOutlineMask)?.path, tint: tint)
     }
@@ -689,18 +659,7 @@ extension Renderer {
     }
 
     private func hostedGlassNear(_ l: LoomLayer, _ e: Element, _ visible: CGRect, margin: CGFloat) -> Bool {
-        var rect = CGRect(origin: .zero, size: e.frame.size)
-        var x = e
-        while let p = x.layoutParent {
-            rect.origin.x += x.frame.minX
-            rect.origin.y += x.frame.minY
-            if p.kind == .scroll {
-                let viewport = CGRect(origin: p.scrollOffset, size: p.frame.size)
-                return rect.intersects(viewport.insetBy(dx: -margin, dy: -margin))
-            }
-            x = p
-        }
-        return l.convert(l.bounds, to: root).intersects(visible.insetBy(dx: -margin, dy: -margin))
+        GlassStyle.nearViewport(e, visible: visible, margin: margin, rootFrame: l.convert(l.bounds, to: root))
     }
 
     func noteHostedGlassScroll(_ e: Element) {
