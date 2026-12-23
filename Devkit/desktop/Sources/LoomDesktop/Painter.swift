@@ -1,6 +1,7 @@
 import CLoomHost
 import Foundation
 import LoomCore
+import LoomGeometry
 
 final class Painter {
     let type: Typesetter
@@ -17,6 +18,7 @@ final class Painter {
     private var window = CGRect.zero
     var hovered: Element?
     var pressed: Element?
+    var presses = PressScales()
     var field: Field?
     var selection: TextSelection?
     let texts = FieldTexts()
@@ -26,6 +28,9 @@ final class Painter {
     var scrolled: (element: Element, at: Double)?
     var embed: ((String, Canvas, CGRect, Radii) -> Bool)?
     private var wake: Double?
+    private var stands: [String: Stand] = [:]
+    var voiceBlobs: UInt64 = 0
+    var reducesMotion = false
 
     init(type: Typesetter, images: Images) {
         self.type = type
@@ -36,12 +41,40 @@ final class Painter {
 
     func paint(_ root: Element, size: CGSize, background: Ink, on canvas: Canvas = Canvas()) -> Double? {
         wake = nil
+        presses.removeSettled(at: time)
         let bounds = CGRect(origin: .zero, size: size)
         window = canvas.t.bounds(bounds)
         canvas.fill(bounds, background)
-        draw(root, canvas, window)
+        let look = look(root)
+        if !look.hidden { draw(root, look, canvas, canvas.t.area(bounds)) }
         if let menu { paint(menu, on: canvas) }
         return wake
+    }
+
+    func look(_ e: Element) -> Look {
+        let kept = e.renderObject
+        if let known = kept as? Look, known.stamp == e.styleStamp, known.palette == type.generation { return known }
+        let made = Look(e, palette, type.generation)
+        if kept == nil || kept is Look { e.renderObject = made }
+        return made
+    }
+
+    func forEachShown(_ e: Element, backwards: Bool = false, _ body: (Element, Look) -> Bool) {
+        let children = e.children
+        guard !e.isPager, !children.contains(where: { look($0).raised }) else {
+            let sorted = Self.children(e)
+            for i in sorted.indices {
+                let c = sorted[backwards ? sorted.count - 1 - i : i]
+                if !body(c, look(c)) { return }
+            }
+            return
+        }
+        let chooses = e.kind == .fits || e.kind.isTransparent && e.layoutParentKind == .fits
+        for i in children.indices {
+            let c = children[backwards ? children.count - 1 - i : i], look = look(c)
+            if look.skipped || chooses && !e.hostsChosenAlternative(c) { continue }
+            if !body(c, look) { return }
+        }
     }
 
     static func pose(_ e: Element) -> Affine {
@@ -49,13 +82,14 @@ final class Painter {
         let frame = Affine.translation(Double(e.frame.minX), Double(e.frame.minY))
         let sx = Double(s.scale * s.scaleX) * (s.flipsForRightToLeft ? -1 : 1), sy = Double(s.scale * s.scaleY)
         guard sx != 1 || sy != 1 || s.rotation != 0 || s.offsetX != 0 || s.offsetY != 0 else { return frame }
-        let w = Double(e.frame.width) / 2, h = Double(e.frame.height) / 2
-        return Affine.translation(-w, -h).then(.rotation(Double(s.rotation) * .pi / 180)).then(.scale(sx, sy)).then(.translation(w + Double(s.offsetX), h + Double(s.offsetY))).then(frame)
+        let anchor = s.transformAnchor
+        let x = Double(e.frame.width * anchor.x), y = Double(e.frame.height * anchor.y)
+        return Affine.translation(-x, -y).then(.rotation(Double(s.rotation) * .pi / 180)).then(.scale(sx, sy)).then(.translation(x + Double(s.offsetX), y + Double(s.offsetY))).then(frame)
     }
 
     static func children(_ e: Element) -> [Element] {
         func shown(_ c: Element) -> Bool { !c.style.hidden && !c.style.maskContent && e.hostsChosenAlternative(c) }
-        var children = e.children
+        var children = e.isPager ? e.layoutChildren.filter { e.pageAttached($0) } : e.children
         if !children.allSatisfy(shown) { children = children.filter(shown) }
         guard children.contains(where: { $0.style.zIndex != 0 }) else { return children }
         return children.enumerated().sorted { ($0.element.style.zIndex, $0.offset) < ($1.element.style.zIndex, $1.offset) }.map(\.element)
@@ -70,38 +104,45 @@ final class Painter {
         return false
     }
 
-    private func draw(_ e: Element, _ canvas: Canvas, _ visible: CGRect) {
-        let s = e.style
-        if s.hidden { return }
-        if e.kind.isTransparent {
-            for c in Self.children(e) { draw(c, canvas, visible) }
-            return
+    private func drawChildren(_ e: Element, _ canvas: Canvas, _ visible: Area) {
+        forEachShown(e) { child, look in
+            draw(child, look, canvas, visible)
+            return true
         }
+    }
+
+    private func draw(_ e: Element, _ look: Look, _ canvas: Canvas, _ visible: Area) {
+        if e.kind.isTransparent { return drawChildren(e, canvas, visible) }
         var c = canvas
-        c.alpha *= Double(s.opacity)
-        if pressed === e, s.pressOpacity < 1 { c.alpha *= Double(s.pressOpacity) }
+        c.alpha *= look.opacity
+        if pressed === e, e.style.pressOpacity < 1, !PressScales.replacesDimming(e) { c.alpha *= Double(e.style.pressOpacity) }
         guard c.alpha > 0.001 else { return }
-        c.t = Self.pose(e).then(canvas.t)
-        let bounds = CGRect(origin: .zero, size: e.frame.size)
-        let area = c.t.bounds(bounds)
+        let frame = e.frame
+        c.t = look.moves(e) ? Self.pose(e).then(canvas.t) : canvas.t.moved(frame.origin.x.native, frame.origin.y.native)
+        if let press = presses.current(e, at: time) {
+            let x = Double(frame.width) / 2, y = Double(frame.height) / 2
+            c.t = Affine.translation(-x, -y).then(.scale(press.scale, press.scale)).then(.translation(x, y)).then(c.t)
+            if press.isMoving { again(1.0 / 60) }
+        }
+        let bounds = CGRect(origin: .zero, size: frame.size)
+        let area = c.t.area(bounds), leaf = e.children.isEmpty
+        if (look.clips || leaf) && !area.touches(visible, within: 60) { return }
+        let radii = look.radii(e, frame.size)
+        switch look.surface {
+        case .none: break
+        case let .plain(ink, border, line): c.fill(bounds, radii, ink, border: border, borderInk: line)
+        case .custom: box(e, c, bounds, radii)
+        }
+        if look.draws { content(e, look, c, bounds, radii, visible) }
+        guard !leaf else { return }
+        guard look.clips else { return drawChildren(e, c, visible) }
         let scrolls = e.kind.isScroll
-        let clips = (s.clip || scrolls) && s.shadow == 0 && s.pathData.isEmpty
-        if (clips || e.children.isEmpty) && !area.insetBy(dx: -60, dy: -60).intersects(visible) { return }
-        let radii = e.kind == .circle ? Radii(Double(min(bounds.width, bounds.height) / 2)) : Radii(s, bounds.size)
-        box(e, c, bounds, radii)
-        content(e, c, bounds, radii)
-        guard !e.children.isEmpty else { return }
-        func descend(_ c: Canvas, _ visible: CGRect) {
-            var inner = c
-            if scrolls { inner.t = Affine.translation(-Double(e.scrollOffset.x), -Double(e.scrollOffset.y)).then(c.t) }
-            for child in Self.children(e) { draw(child, inner, visible) }
+        c.clipping(bounds, radii) { clipped in
+            var inner = clipped
+            if scrolls { inner.t = clipped.t.moved(-e.scrollOffset.x.native, -e.scrollOffset.y.native) }
+            drawChildren(e, inner, visible.shared(area))
         }
-        if clips {
-            c.clipping(bounds, radii) { descend($0, visible.intersection(area)) }
-            if scrolls { scroller(e, c) }
-        } else {
-            descend(c, visible)
-        }
+        if scrolls { scroller(e, c) }
     }
 
     private func fillInk(_ e: Element) -> Ink? {
@@ -112,7 +153,7 @@ final class Painter {
         case .circle, .rect: return palette.ink(s.background ?? s.foreground)
         case .textField: return palette.ink(s.background, "surface")
         case .searchField: return palette.ink(s.background, "searchField")
-        case .divider, .slider, .progress, .toggle, .segments, .stepSlider: return nil
+        case .divider, .slider, .progress, .toggle, .segments, .stepSlider, .radialProgress: return nil
         default: return palette.ink(s.background)
         }
     }
@@ -242,18 +283,18 @@ final class Painter {
         }
         guard s.borderWidth > 0 else { return }
         loom_path_begin()
-        inner.trace(vector.content, node)
+        inner.trace(vector.content, node, stroke: s.stroke)
         let dash = s.dash.asList ?? s.dash.fields?["pattern"]?.asList ?? []
         for length in dash.compactMap(\.asDouble) { loom_path_dash(Float(length * c.t.magnitude)) }
         let caps = ["butt": 0, "round": 1, "square": 2], joins = ["miter": 0, "round": 1, "bevel": 2]
         loom_path_stroke(palette.ink(s.borderColor, "separator").faded(c.alpha).packed, Float(Double(s.borderWidth) * c.t.magnitude), UInt32(caps[s.lineCap] ?? 0), UInt32(joins[s.lineJoin] ?? 0))
     }
 
-    private func content(_ e: Element, _ c: Canvas, _ bounds: CGRect, _ radii: Radii) {
-        let s = e.style
-        let inner = CGRect(x: s.padding.leading, y: s.padding.top, width: max(0, bounds.width - s.padding.horizontal), height: max(0, bounds.height - s.padding.top - s.padding.bottom))
+    private func content(_ e: Element, _ look: Look, _ c: Canvas, _ bounds: CGRect, _ radii: Radii, _ visible: Area) {
+        let s = e.style, padding = look.padding
+        let inner = CGRect(x: padding.leading, y: padding.top, width: max(0, bounds.width - padding.horizontal), height: max(0, bounds.height - padding.top - padding.bottom))
         switch e.kind {
-        case .text: text(e, c, inner)
+        case .text: text(e, look, c, inner)
         case .image: image(e, s.image, c, inner, s.clip ? radii : Radii())
         case .svg:
             if let vector = s.vector { c.vector(vector, inner, current: palette.ink(e.effectiveForeground, "text"), tint: palette.ink(s.tint)) }
@@ -264,7 +305,8 @@ final class Painter {
         case .slider, .stepSlider: slider(e, c, inner)
         case .progress: progress(e, c, inner)
         case .spinner, .infiniteProgress: spinner(e, c, inner)
-        case .radialProgress, .pieChart, .fireTimer: ring(e, c, inner)
+        case .radialProgress: radial(e, c, bounds)
+        case .pieChart, .fireTimer: ring(e, c, inner)
         case .waveform: waveform(e, c, inner)
         case .storyRing: stories(e, c, bounds)
         case .textField, .searchField, .tokenField: input(e, c, bounds)
@@ -273,16 +315,15 @@ final class Painter {
         case .chart: chart(e, c, bounds)
         case .chartPreview: chartPreview(e, c, bounds)
         case .chartLegend: chartLegend(e, c, bounds)
-        case .timePicker, .keyEntry, .voiceBlob, .glassWave, .scene3D, .particles:
+        case .voiceBlob: voiceBlob(e, c, bounds, visible)
+        case .timePicker, .glassWave, .scene3D, .particles:
             Log.note("no drawing for \(e.kind)")
         default: break
         }
     }
 
-    private func text(_ e: Element, _ c: Canvas, _ inner: CGRect) {
-        let s = e.style
-        let content = type.content(e, drawing: true)
-        let block = type.block(e, content: content, width: inner.width)
+    private func text(_ e: Element, _ look: Look, _ c: Canvas, _ inner: CGRect) {
+        let s = e.style, text = look.text(e, type, width: inner.width), content = text.content, block = text.block
         let dy = max(0, Double((inner.height - block.size.height) / 2).rounded())
         let y = Double(inner.minY) + dy, x = Double(inner.minX)
         if let selection, selection.element === e {
@@ -387,21 +428,46 @@ final class Painter {
 
     private static let pairs: [(UInt32, UInt32)] = [(0xff885e, 0xff516a), (0xffcd6a, 0xffa85c), (0x82b1ff, 0x665fff), (0xa0de7e, 0x54cb68), (0x53edd6, 0x28c9b7), (0x72d5fd, 0x2a9ef1), (0xe0a2f3, 0xd669ed)]
 
-    private func placeholder(_ name: String, _ c: Canvas, _ rect: CGRect, _ radii: Radii) {
-        guard name.contains("avatar") || name.contains("photo") || name.contains("peer") else {
-            if name.hasPrefix("icon.") { return }
-            c.fill(rect, radii, palette.ink(.token("track"), "track").faded(0.6))
-            return
+    private enum Stand {
+        case empty
+        case track
+        case person(Gradient, initials: String)
+
+        init(_ name: String) {
+            guard name.contains("avatar") || name.contains("photo") || name.contains("peer") else {
+                self = name.hasPrefix("icon.") ? .empty : .track
+                return
+            }
+            let hash = name.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value }
+            let pair = Painter.pairs[Int(hash % UInt32(Painter.pairs.count))]
+            let gradient = Gradient(stops: [(0, Ink(rgb: pair.0)), (1, Ink(rgb: pair.1))], angle: 180)
+            guard let mark = name.firstIndex(of: ":"), name.hasPrefix("avatar") else {
+                self = .person(gradient, initials: "")
+                return
+            }
+            self = .person(gradient, initials: name[name.index(after: mark)...].split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined().uppercased())
         }
-        let hash = name.unicodeScalars.reduce(UInt32(7)) { ($0 &* 31) &+ $1.value }
-        let pair = Self.pairs[Int(hash % UInt32(Self.pairs.count))]
-        let round = abs(rect.width - rect.height) < 1 && radii.isZero ? Radii(Double(rect.width) / 2) : radii
-        c.fill(rect, round, nil, gradient: Gradient(stops: [(0, Ink(rgb: pair.0)), (1, Ink(rgb: pair.1))], angle: 180))
-        guard let mark = name.firstIndex(of: ":"), name.hasPrefix("avatar") else { return }
-        let initials = name[name.index(after: mark)...].split(separator: " ").prefix(2).compactMap(\.first).map(String.init).joined().uppercased()
-        guard !initials.isEmpty else { return }
-        let block = type.line(initials, Face(family: Palette.rounded, size: (Double(rect.height) * 0.42).rounded(), weight: 600), Ink(1, 1, 1))
-        c.text(block, x: Double(rect.minX), y: Double(rect.midY) - Double(block.size.height) / 2, width: Double(rect.width), align: .center)
+    }
+
+    private func stand(_ name: String) -> Stand {
+        if let known = stands[name] { return known }
+        if stands.count >= 1024 { stands.removeAll() }
+        let made = Stand(name)
+        stands[name] = made
+        return made
+    }
+
+    private func placeholder(_ name: String, _ c: Canvas, _ rect: CGRect, _ radii: Radii) {
+        switch stand(name) {
+        case .empty: break
+        case .track: c.fill(rect, radii, palette.ink(.token("track"), "track").faded(0.6))
+        case let .person(gradient, initials):
+            let round = abs(rect.width - rect.height) < 1 && radii.isZero ? Radii(Double(rect.width) / 2) : radii
+            c.fill(rect, round, nil, gradient: gradient)
+            guard !initials.isEmpty else { return }
+            let block = type.line(initials, Face(family: Palette.rounded, size: (Double(rect.height) * 0.42).rounded(), weight: 600), Ink(1, 1, 1))
+            c.text(block, x: Double(rect.minX), y: Double(rect.midY) - Double(block.size.height) / 2, width: Double(rect.width), align: .center)
+        }
     }
 
     static func source(_ e: Element) -> String { e.style.image.isEmpty ? e.style.text : e.style.image }
@@ -440,13 +506,13 @@ final class Painter {
     private func toggle(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
         let on = e.style.value != 0
         let k = max(0, min(bounds.width / 44, bounds.height / 24))
-        var c = c
-        if e.style.disabled { c.alpha *= 0.5 }
+        let disabled = e.style.disabled
         let track = CGRect(x: bounds.midX - 22 * k, y: bounds.midY - 10 * k, width: 44 * k, height: 20 * k)
-        c.fill(track, Radii(Double(track.height) / 2), on ? palette.ink(e.style.tint, "accent") : palette.ink(e.style.offTint, "toggleOff"))
+        let ink = disabled ? palette.ink(e.style.disabledTint, "disabledTrack") : on ? palette.ink(e.style.tint, "accent") : palette.ink(e.style.offTint, "toggleOff")
+        c.fill(track, Radii(Double(track.height) / 2), ink)
         let knob = CGRect(x: track.minX + (on ? 16 : 2) * k, y: track.minY + 2 * k, width: 26 * k, height: 16 * k)
         c.shadow(knob, radius: Double(knob.height) / 2, dx: 0, dy: 0.5, blur: 1, Ink(0, 0, 0, 0.2))
-        c.fill(knob, Radii(Double(knob.height) / 2), Ink(1, 1, 1))
+        c.fill(knob, Radii(Double(knob.height) / 2), Ink(1, 1, 1, disabled ? 0.6 : 1))
     }
 
     static func segmentFrames(_ e: Element, _ type: Typesetter) -> [CGRect] {
@@ -489,7 +555,43 @@ final class Painter {
         return CGFloat(max(0, min(1, ((s.progress ?? s.value) - low) / (high - low))))
     }
 
+    struct KnobSlider {
+        let track: CGRect
+        let fill: CGRect
+        let tick: CGRect?
+        let knob: CGRect
+
+        init?(_ e: Element) {
+            let s = e.style
+            guard e.kind == .slider, !s.vertical, s.lineWidth == nil, let d = s.knob else { return nil }
+            let width = max(1, e.frame.width - d)
+            let height = e.frame.height
+            let span = s.maxValue - s.minValue
+            func position(_ value: Double) -> CGFloat {
+                let fraction = span > 0 ? max(0, min(1, (value - s.minValue) / span)) : 0
+                return d / 2 + width * CGFloat(fraction)
+            }
+            let current = position(s.value), origin = s.origin.map(position)
+            let start = origin ?? d / 2
+            let y = floor((height - 2) / 2)
+            track = CGRect(x: d / 2, y: y, width: width, height: 2)
+            fill = CGRect(x: min(start, current), y: y, width: abs(current - start), height: 2)
+            tick = origin.map { CGRect(x: $0 - 2, y: floor((height - 12) / 2), width: 4, height: 12) }
+            knob = CGRect(x: current - d / 2, y: floor((height - d) / 2), width: d, height: d)
+        }
+    }
+
     private func slider(_ e: Element, _ c: Canvas, _ rect: CGRect) {
+        if let slider = KnobSlider(e) {
+            let color = palette.ink(e.style.tint ?? e.style.foreground, "accent")
+            c.fill(slider.track, palette.ink(e.style.background, "track"))
+            c.fill(slider.fill, color)
+            if let tick = slider.tick { c.fill(tick, color) }
+            let radius = Double(slider.knob.width) / 2
+            c.shadow(slider.knob, radius: radius, dx: 0, dy: 0.5, blur: 1.5, Ink(0, 0, 0, 0.5))
+            c.fill(slider.knob, Radii(radius), Ink(1, 1, 1))
+            return
+        }
         let f = Self.fraction(e)
         let tint = palette.ink(e.style.tint, "accent"), off = palette.ink(e.style.offTint, "track")
         if e.style.vertical {
@@ -512,11 +614,25 @@ final class Painter {
         c.fill(CGRect(x: rect.minX, y: rect.minY, width: rect.width * Self.fraction(e), height: rect.height), radii, palette.ink(e.style.tint ?? e.style.foreground, "accent"))
     }
 
+    static func spinnerArc(_ e: Element, side: Double) -> (radius: Double, width: Double, sweep: Double) {
+        let s = e.style
+        if e.kind == .spinner {
+            let width = Double(s.lineWidth ?? 2)
+            return ((side - width) / 2, width, 1.6 * .pi)
+        }
+        let width = s.lineWidth.map { Double($0) } ?? max(1.6, 2.25 * side / 50)
+        let inset = Double(s.inset) + (s.lineWidth == nil ? 5 : 0)
+        let fraction = max(0, min(1, s.progress ?? 0.8))
+        return (max(0, side - width - inset) / 2, width, 2 * .pi * fraction)
+    }
+
     private func spinner(_ e: Element, _ c: Canvas, _ rect: CGRect) {
-        let side = min(rect.width, rect.height), width = Double(e.style.lineWidth ?? 2)
+        let arc = Self.spinnerArc(e, side: Double(min(rect.width, rect.height)))
+        guard arc.radius > 0, arc.width > 0, arc.sweep > 0 else { return }
         let from = time.truncatingRemainder(dividingBy: 1) * 2 * .pi
-        c.arc(CGPoint(x: rect.midX, y: rect.midY), Double(side) / 2 - width / 2, from, from + 1.6 * .pi, width: width, palette.ink(e.style.tint ?? e.effectiveForeground, "accent"))
-        again(1.0 / 60)
+        let color = e.kind == .spinner ? e.style.tint ?? e.effectiveForeground : e.style.foreground ?? e.style.tint
+        c.arc(CGPoint(x: rect.midX, y: rect.midY), arc.radius, from, from + arc.sweep, width: arc.width, palette.ink(color, "accent"))
+        if arc.sweep < 2 * .pi { again(1.0 / 60) }
     }
 
     private func ring(_ e: Element, _ c: Canvas, _ rect: CGRect) {
@@ -526,6 +642,66 @@ final class Painter {
         let ink = palette.ink(e.style.tint ?? e.effectiveForeground, "accent")
         c.arc(center, side / 2 - width / 2, 0, 2 * .pi, width: width, ink.faded(0.2))
         c.arc(center, side / 2 - width / 2, -.pi / 2, -.pi / 2 + 2 * .pi * max(0.02, f), width: width, ink)
+    }
+
+    private func radial(_ e: Element, _ c: Canvas, _ bounds: CGRect) {
+        let s = e.style, d = bounds.width, half = Double(d) / 2
+        let ink = palette.ink(s.foreground ?? s.tint, "white"), lineWidth = s.lineWidth ?? 2
+        c.fill(CGRect(x: 0, y: 0, width: d, height: d), Radii(half), palette.ink(s.background))
+        func stroke(_ points: [CGPoint], _ width: CGFloat) {
+            loom_path_begin()
+            c.move(Double(points[0].x), Double(points[0].y))
+            for p in points.dropFirst() { c.line(Double(p.x), Double(p.y)) }
+            loom_path_stroke(ink.faded(c.alpha).packed, Float(Double(width) * c.t.magnitude), 1, 1)
+        }
+        func lines(_ g: RadialProgressGlyphGeometry, stem: Bool) {
+            for part in stem ? [g.stem, g.first, g.second] : [g.first, g.second] {
+                stroke([part.from, part.to].map { CGPoint(x: $0.x, y: $0.y) }, g.lineWidth)
+            }
+        }
+        func icon(_ name: String) {
+            guard let size = images.size(name) else { return }
+            let x = ((d - size.width) / 2).rounded() + s.iconOffset.x, y = ((d - size.height) / 2).rounded() + s.iconOffset.y
+            image(e, name, c, CGRect(origin: CGPoint(x: x, y: y), size: size), Radii())
+        }
+        func ring() {
+            let progress = max(0, min(1, Double(s.progress ?? s.value))), shown = s.twist ? max(progress, 0.05) : progress
+            let radius = RadialProgressGlyphGeometry.ringPathDiameter(diameter: d, lineWidth: lineWidth, twist: s.twist) / 2
+            let turn = s.twist ? time.truncatingRemainder(dividingBy: 2) * .pi : 0
+            let end = shown * 2 * .pi
+            if shown > 0 { c.arc(CGPoint(x: half, y: half), Double(radius), turn - .pi / 2 + (s.clockwise ? 0 : end), turn - .pi / 2 + (s.clockwise ? end : 2 * .pi), width: Double(lineWidth), ink) }
+            if s.twist { again(1.0 / 60) }
+        }
+        switch s.text {
+        case "remote", "download": lines(.arrow(diameter: d), stem: true)
+        case "fetching", "loading", "cancel":
+            if s.cancelIcon.isEmpty {
+                lines(.cross(diameter: d, ringInnerRadius: RadialProgressGlyphGeometry.ringInnerRadius(diameter: d, lineWidth: lineWidth, twist: s.twist)), stem: false)
+            } else {
+                icon(s.cancelIcon)
+            }
+            ring()
+        case "impossible", "impossibleFetching": ring()
+        case "success", "done", "check":
+            let small = d < 36, x = d / 2 - (small ? 7 : 10), y = d / 2 + 1
+            let low = small ? CGPoint(x: x + 4.5, y: y + 4.5) : CGPoint(x: x + 7, y: y + 7)
+            stroke([CGPoint(x: x, y: y), low, small ? CGPoint(x: low.x + 10.05, y: low.y - 11.055) : CGPoint(x: low.x + 15.075, y: low.y - 16.08)], abs(d - 32) < 0.1 ? 2 : 2.5)
+        case "play":
+            var inner = c
+            let k = d < 40 ? Double(d) / 50 : 1
+            inner.t = Affine.translation(-7.5, -9).then(.scale(k, k)).then(.translation(half + 1.5, half)).then(c.t)
+            loom_path_begin()
+            inner.move(1.719, 0.209)
+            inner.cubic(0.77, -0.351, 0, 0.091, 0, 1.188)
+            inner.line(0, 16.856)
+            inner.cubic(0, 17.957, 0.751, 18.357, 1.674, 17.752)
+            inner.line(14.107, 9.602)
+            inner.cubic(15.032, 8.996, 15.009, 8.05, 14.062, 7.491)
+            loom_path_close()
+            loom_path_fill(ink.faded(c.alpha).packed, false)
+        case "icon": icon(s.image)
+        default: break
+        }
     }
 
     private func waveform(_ e: Element, _ c: Canvas, _ rect: CGRect) {

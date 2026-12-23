@@ -48,6 +48,28 @@ private func checkAxisLockAndDiagonal() -> CaseResult {
     return r
 }
 
+private func checkGestureStartsWithoutOverflow() -> CaseResult {
+    var r = CaseResult(name: "gesture_starts_without_overflow")
+    var router = ScrollRouter()
+    let tabs = ScrollTarget(id: "tabs", axis: .horizontal, offset: 0, maxOffset: 0)
+    let list = ScrollTarget(id: "list", axis: .vertical, offset: 30, maxOffset: 500)
+    let across = router.route(chain: [tabs, list], dx: -8, dy: 0, precise: true, time: 0)
+    r.check(across.steps.isEmpty && across.unconsumed == 8, "fitting tabs leave horizontal movement unused")
+    r.check(router.lockedAxis == nil && router.ownerID == nil, "fitting tabs cannot capture a gesture")
+    let down = router.route(chain: [tabs, list], dx: -1, dy: -12, precise: true, time: 0.016)
+    r.check(router.ownerID == "list" && down.steps.first?.newOffset == 42, "the list takes the first vertical movement")
+
+    let strip = ScrollTarget(id: "tabs", axis: .horizontal, offset: 0, maxOffset: 150)
+    _ = router.route(chain: [strip], dx: 0, dy: -6, precise: true, time: 1)
+    let sideways = router.route(chain: [strip], dx: -9, dy: 0, precise: true, time: 1.016)
+    r.check(router.ownerID == "tabs" && sideways.steps.first?.newOffset == 9, "a missing vertical target cannot block the strip")
+
+    _ = router.route(chain: [strip, list], dx: 8, dy: 0, precise: true, time: 2)
+    let reverse = router.route(chain: [strip, list], dx: -5, dy: -20, precise: true, time: 2.016)
+    r.check(router.ownerID == "tabs" && reverse.steps.first?.newOffset == 5, "an overflowing strip at its edge keeps the axis")
+    return r
+}
+
 private func checkDefaultStripWheel() -> CaseResult {
     var r = CaseResult(name: "default_strip_wheel")
     var router = ScrollRouter()
@@ -79,6 +101,26 @@ private func checkDefaultStripWheel() -> CaseResult {
     r.check(start.steps.first?.targetID == "list", "a fitting strip yields to its list")
     let continued = router.route(chain: [strip, list], dx: 0, dy: -10, precise: true, time: 2.01)
     r.check(continued.steps.first?.targetID == "list", "the captured list keeps the gesture")
+    return r
+}
+
+private func checkRemovedWheelStripHandoff() -> CaseResult {
+    var r = CaseResult(name: "removed_wheel_strip_handoff")
+    var router = ScrollRouter()
+    var child = ScrollTarget(id: "child", axis: .horizontal, offset: 0, maxOffset: 100)
+    child.mapsVerticalWheel = true
+    var parent = ScrollTarget(id: "parent", axis: .horizontal, offset: 10, maxOffset: 200)
+    parent.mapsVerticalWheel = true
+    let list = ScrollTarget(id: "list", axis: .vertical, offset: 0, maxOffset: 500)
+
+    let initial = router.route(chain: [child, parent, list], dx: 0, dy: -20, precise: true, time: 0)
+    r.check(initial.steps.first?.targetID == "child" && router.ownerID == "child", "child should capture the wheel")
+    let next = router.route(chain: [parent, list], dx: 0, dy: -30, precise: true, time: 0.016)
+    r.check(next.lockedAxis == .horizontal, "the gesture stays horizontal")
+    r.check(next.steps.count == 1 && next.steps.first?.targetID == "parent", "parent should receive the first wheel event after removal")
+    r.checkApprox(next.steps.first?.newOffset ?? -1, 40, "parent offset")
+    r.checkApprox(next.steps.first?.consumed ?? -1, 30, "parent consumption")
+    r.check(router.ownerID == "parent", "capture should transfer to parent")
     return r
 }
 
@@ -186,7 +228,9 @@ private func checkHighVolumeReplayLatency() -> CaseResult {
 
 private let results = [
     checkAxisLockAndDiagonal(),
+    checkGestureStartsWithoutOverflow(),
     checkDefaultStripWheel(),
+    checkRemovedWheelStripHandoff(),
     checkParentHandoffNoDoubling(),
     checkShrunkTargetHandoff(),
     checkRemovedChildAndReset(),

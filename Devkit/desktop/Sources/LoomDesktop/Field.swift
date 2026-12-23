@@ -37,12 +37,14 @@ final class Field {
         self.element = element
         self.texts = texts
         self.since = since
-        synced = texts.text(element)
+        synced = KeyEntry.holds(element) ? "" : texts.text(element)
         editor = LoomFieldEditor(text: synced, multiline: Self.multiline(element), limit: Self.limit(element), sessionID: UInt64(session))
+        editor.edit.allow = element.style.allow
     }
 
-    static let kinds: Set<NodeKind> = [.textField, .searchField, .tokenField, .codeField]
+    static let kinds: Set<NodeKind> = [.textField, .searchField, .tokenField, .codeField, .keyEntry]
     static func takes(_ e: Element) -> Bool { kinds.contains(e.kind) }
+    static func opens(_ e: Element) -> Bool { !e.style.disabled || KeyEntry.holds(e) }
     static func secret(_ e: Element) -> Bool { e.style.secure || !e.style.secretField.isEmpty }
     static func limit(_ e: Element) -> Int { e.kind == .codeField ? max(1, e.style.columns) : max(0, e.style.limit) }
     static func multiline(_ e: Element) -> Bool { e.kind == .textField && e.style.lineLimit > 1 }
@@ -81,9 +83,10 @@ final class Field {
     var session: UInt32 { UInt32(truncatingIfNeeded: editor.sessionID) }
 
     func sync() -> Bool {
-        guard let element else { return false }
+        guard let element, !KeyEntry.holds(element) else { return false }
         edit.limit = Self.limit(element)
         edit.multiline = Self.multiline(element)
+        edit.allow = element.style.allow
         guard element.style.binding != nil || FieldTexts.key(element) != nil else { return false }
         return sync(text: texts.text(element))
     }
@@ -204,7 +207,9 @@ struct FieldLayout {
     func edge(_ offset: Int, end: Bool) -> FieldSpot {
         guard block.lines > 1 else { return FieldSpot(offset: end ? edit.length : 0, line: 0) }
         let line = line(offset, byte(offset))
-        return FieldSpot(offset: edit.offset(byte: end ? block.end(line) : block.start(line)), line: line)
+        let boundary = end ? block.end(line) : block.start(line)
+        let position = secure ? edit.offset(character: boundary / 3) : edit.offset(byte: boundary)
+        return FieldSpot(offset: position, line: line)
     }
 
     func step(_ offset: Int, lines: Int) -> FieldSpot {

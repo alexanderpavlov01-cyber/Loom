@@ -13,6 +13,7 @@ public struct LoomTextEdit: Equatable, Sendable {
     public private(set) var marked: Range<Int>?
     public var limit: Int
     public var multiline: Bool
+    public var allow = ""
     private var origin: Snapshot?
     private var groupStart: Snapshot?
     private var undo: [Snapshot] = []
@@ -208,10 +209,15 @@ public struct LoomTextEdit: Equatable, Sendable {
         origin = nil
     }
 
-    public mutating func replace(_ range: Range<Int>? = nil, with raw: String) {
-        guard let insert = normalizedInput(raw) else { return }
+    @discardableResult
+    public mutating func replace(_ range: Range<Int>? = nil, with raw: String) -> Bool {
+        guard let insert = normalizedInput(raw) else { return false }
         let target = range.map(snapped) ?? marked ?? selection
         let old = snapshot
+        guard LoomTextFilter.allows(allow, insert) else {
+            if let origin, range == nil || target == marked { restore(origin) }
+            return false
+        }
         if let range, let kept = marked, !range.isEmpty || !insert.isEmpty, target.upperBound <= kept.lowerBound || target.lowerBound >= kept.upperBound {
             let made = fitted(insert, target)
             splice(target, made)
@@ -220,16 +226,17 @@ public struct LoomTextEdit: Equatable, Sendable {
             if target.upperBound <= kept.lowerBound { marked = kept.lowerBound + shift..<kept.upperBound + shift }
             anchor = snapped(moved(anchor))
             caret = snapped(moved(caret))
-            return
+            return true
         }
         let made = fitted(insert, target)
-        guard marked != nil || !made.isEmpty || insert.isEmpty else { return }
+        guard marked != nil || !made.isEmpty || insert.isEmpty else { return true }
         let far = made.isEmpty && range != nil && !target.contains(caret)
         let shift = caret >= target.upperBound ? target.count : 0
         splice(target, made)
         caret = snapped(far ? caret - shift : target.lowerBound + made.utf16.count)
         anchor = caret
         if marked != nil { finish() } else { record(old) }
+        return true
     }
 
     public mutating func mark(_ range: Range<Int>? = nil, with raw: String, selected: Range<Int>? = nil) {
@@ -254,15 +261,31 @@ public struct LoomTextEdit: Equatable, Sendable {
     public mutating func compose(_ range: Range<Int>) {
         let range = snapped(range)
         guard !range.isEmpty else { return unmark() }
+        let excess = marked?.clamped(to: range) == marked ? nil : markedExcess
         if origin == nil { origin = snapshot }
         marked = range
+        if let excess { erase(excess) }
+        if marked?.isEmpty == true { finish() }
     }
 
-    public mutating func unmark() {
-        guard let range = marked else { return }
-        let end = range.lowerBound + fitted(self[range], range).utf16.count
-        if end < range.upperBound { erase(end..<range.upperBound) }
+    public mutating func unmark() { _ = unmark(moving: selection) }
+
+    mutating func unmark(moving range: Range<Int>) -> Range<Int> {
+        guard let draft = marked else { return range }
+        if let origin, !origin.text.utf16.elementsEqual(text.utf16), !LoomTextFilter.allows(allow, self[draft]) {
+            restore(origin)
+            return selection
+        }
+        let excess = markedExcess
+        if let excess { erase(excess) }
         finish()
+        return excess.map { Self.moved(range, erasing: $0) } ?? range
+    }
+
+    private var markedExcess: Range<Int>? {
+        guard let marked else { return nil }
+        let end = marked.lowerBound + fitted(self[marked], marked).utf16.count
+        return end < marked.upperBound ? end..<marked.upperBound : nil
     }
 
     public mutating func cancel() {
@@ -285,11 +308,18 @@ public struct LoomTextEdit: Equatable, Sendable {
     }
 
     private mutating func erase(_ range: Range<Int>) {
-        func moved(_ offset: Int) -> Int { offset >= range.upperBound ? offset - range.count : min(offset, range.lowerBound) }
         splice(range, "")
-        anchor = snapped(moved(anchor))
-        caret = snapped(moved(caret))
-        marked = marked.map { moved($0.lowerBound)..<moved($0.upperBound) }
+        anchor = snapped(Self.moved(anchor, erasing: range))
+        caret = snapped(Self.moved(caret, erasing: range))
+        marked = marked.map { Self.moved($0, erasing: range) }
+    }
+
+    private static func moved(_ offset: Int, erasing range: Range<Int>) -> Int {
+        offset >= range.upperBound ? offset - range.count : min(offset, range.lowerBound)
+    }
+
+    private static func moved(_ span: Range<Int>, erasing range: Range<Int>) -> Range<Int> {
+        moved(span.lowerBound, erasing: range)..<moved(span.upperBound, erasing: range)
     }
 
     public var revertible: Bool { origin != nil || !undo.isEmpty || pendingUndo != nil }

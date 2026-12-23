@@ -2,6 +2,7 @@
 #define LOOM_HOST_H
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __ANDROID__
@@ -54,6 +55,24 @@ void loom_path_fill(uint32_t color, bool even_odd);
 void loom_path_stroke(uint32_t color, float width, uint32_t cap, uint32_t join);
 void loom_cursor(uint32_t kind);
 
+typedef struct { const uint8_t *_Nonnull data; size_t length; } LoomGlassProgram;
+typedef struct { uint8_t *_Nonnull data; size_t length; } LoomMaskBuffer;
+typedef struct {
+    int32_t x, y;
+    uint32_t width, height;
+    float advance;
+} LoomLabelMask;
+bool loom_glass_supported(void);
+bool loom_glass(LoomGlassProgram program);
+LoomLabelMask loom_label_mask(const char *_Nonnull text, const char *_Nonnull family, float size, float weight, float scale, float x, float y, bool light);
+bool loom_label_mask_read(LoomMaskBuffer pixels);
+static inline bool loom_glass_paint(const uint8_t *_Nonnull data, size_t length) {
+    return length >= 32 && loom_glass((LoomGlassProgram){data, length});
+}
+static inline bool loom_label_mask_copy(uint8_t *_Nonnull data, size_t length) {
+    return length > 0 && loom_label_mask_read((LoomMaskBuffer){data, length});
+}
+
 uint32_t loom_image_open(const char *_Nonnull path);
 uint32_t loom_image_state(uint32_t id);
 uint32_t loom_image_width(uint32_t id);
@@ -101,9 +120,25 @@ typedef struct {
     uint32_t dpi, refresh;
     bool primary, active;
 } LoomDisplay;
+typedef struct {
+    int32_t status, kind;
+    double rate;
+    int64_t position, end, minimum_seek, maximum_seek;
+    bool next, previous;
+} LoomTransport;
 bool loom_workspace_reveal(const char *_Nonnull folder, const char *_Nonnull paths);
+void loom_input_observe(void (*_Nonnull received)(void));
+int64_t loom_idle_last_input(void);
+uint64_t loom_idle_ticks(void);
 void loom_displays_observe(void (*_Nonnull changed)(void));
 void loom_displays_list(void (*_Nonnull display)(const char *_Nonnull path, LoomDisplay display));
+bool loom_dialog_show(uint32_t id, bool save, uint64_t owner, uint32_t options, const char *_Nonnull title, const char *_Nonnull button,
+                      const char *_Nonnull folder, const char *_Nonnull name, const char *_Nonnull extension, const char *_Nonnull filters,
+                      void (*_Nonnull event)(uint32_t id, uint32_t kind, const char *_Nonnull text));
+void loom_dialog_cancel(uint32_t id);
+void loom_transport_observe(void (*_Nonnull event)(uint32_t kind, int64_t value));
+bool loom_transport_show(LoomTransport state, uint32_t changes, const char *_Nonnull title, const char *_Nonnull artist);
+void loom_transport_clear(void);
 size_t loom_clipboard_size(uint32_t kind);
 bool loom_clipboard_read(uint32_t kind, LoomClipboardBuffer bytes);
 bool loom_clipboard_write(uint32_t kind, LoomClipboardBytes bytes);
@@ -141,6 +176,9 @@ typedef struct {
 } LoomMonitor;
 bool loom_monitors_observe(void (*_Nonnull changed)(void));
 void loom_monitors_list(void (*_Nonnull monitor)(const char *_Nonnull name, LoomMonitor monitor));
+void loom_input_observe(void (*_Nonnull received)(void));
+int64_t loom_idle_mutter(void);
+int64_t loom_idle_screen_saver(void);
 #endif
 void loom_host_on_drop(void (*_Nonnull path)(const char *_Nonnull path), void (*_Nonnull change)(uint32_t kind, float x, float y));
 void loom_host_on_pinch(void (*_Nonnull change)(uint32_t kind, float x, float y, float magnification));

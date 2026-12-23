@@ -1,5 +1,8 @@
 import Foundation
 import LoomCore
+#if os(Windows)
+import WinSDK
+#endif
 
 struct Ink: Hashable {
     var r, g, b, a: Double
@@ -124,7 +127,7 @@ struct Palette {
         ("sidebarIconSelected", "accent"), ("sidebarTextSelected", "accent"), ("sidebarBadge", "accent"), ("sidebarBadgeMuted", "grayIcon"),
         ("searchField", "surface"), ("searchFieldFocused", "surface"), ("searchFieldBorder", "separator"), ("onlineDot", "accent"), ("accentIcon", "accent"), ("delivery", "accentIcon"), ("draftLabel", "red"),
         ("chatListService", "secondary"), ("chatListPreview", "secondary"), ("chatListDate", "secondary"), ("chatListArchiveName", "text"), ("sectionBar", "surface"), ("sectionBarText", "secondary"),
-        ("accentFill", "accent"), ("panelBackground", "card"), ("boxTitle", "text"), ("rowText", "text"), ("controlOff", "grayIcon"), ("toggleOff", "track"),
+        ("accentFill", "accent"), ("panelBackground", "card"), ("boxTitle", "text"), ("rowText", "text"), ("controlOff", "grayIcon"), ("toggleOff", "track"), ("disabledTrack", "track"),
         ("buttonHover", "highlight"), ("buttonRipple", "highlight"), ("dangerHover", "highlight"), ("divider", "background"), ("shadowLine", "separator"),
         ("tooltip", "background"), ("tooltipText", "text"), ("tooltipBorder", "separator"), ("toast", "background"), ("toastText", "text"),
         ("filledButton", "accent"), ("accentHighlight", "accent"), ("filledButtonHover", "accentHighlight"), ("filledButtonText", "accentText"),
@@ -236,14 +239,23 @@ struct Palette {
 
 enum Log {
     static var verbose = false
+    static var record: ((String) -> Void)?
     private static var seen = Set<String>()
 
-    static func missing(_ kind: String, _ name: String) { note("missing \(kind): \(name)") }
+    static func missing(_ kind: String, _ name: String) {
+        if verbose { note("missing \(kind): \(name)") }
+    }
 
     static func note(_ text: String) {
         guard verbose, seen.insert(text).inserted else { return }
         warn(text)
     }
 
-    static func warn(_ text: String) { FileHandle.standardError.write(Data(("LoomDesktop: " + text + "\n").utf8)) }
+    static func warn(_ text: String) {
+        record?(text)
+        #if os(Windows)
+        guard let handle = GetStdHandle(STD_ERROR_HANDLE), handle != INVALID_HANDLE_VALUE else { return }
+        #endif
+        try? FileHandle.standardError.write(contentsOf: Data(("LoomDesktop: " + text + "\n").utf8))
+    }
 }

@@ -98,6 +98,38 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) })
     }
 
+    func testTONConnectLinksTakePriorityOverDomainsInsideTheirQueries() {
+        let links = ["before.ton", "tc://?domain=Alice.ton&endpoint=localhost:8080", "tG://?domain=Bob.ToN&v=2", "after.ton"]
+        let text = "🌍 " + links.joined(separator: " ")
+        let found = detectedTextLinks(in: text).sorted { $0.range.location < $1.range.location }
+        XCTAssertEqual(found.map(\.text), links)
+        XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) })
+    }
+
+    func testTONConnectLinksKeepTheirExistingQueryAndStandaloneDomainOrder() {
+        let cases: [(String, [String])] = [
+            ("tc://?id=a)b", ["tc://?id=a)b"]),
+            ("tc://?id=abc after.ton", ["after.ton", "tc://?id=abc"]),
+        ]
+        for (text, links) in cases {
+            let found = detectedTextLinks(in: text)
+            XCTAssertEqual(found.map(\.text), links, text)
+            XCTAssertEqual(found.map(\.range), links.map { (text as NSString).range(of: $0) }, text)
+        }
+    }
+
+    func testTONConnectLinksKeepSeparateDomainsAcrossLinkBreaks() {
+        for separator in ["，", "。", "<", "\"", "«", ")(", "]["] {
+            let text = "🌍 tc://?domain=Alice.ton\(separator)other.ton"
+            let source = text as NSString
+            let separatorRange = source.range(of: separator)
+            let domain = source.range(of: "other.ton")
+            let found = detectedTextLinks(in: text)
+            XCTAssertTrue(found.contains { $0.range == domain && $0.text == "other.ton" }, text)
+            XCTAssertFalse(found.contains { $0.range.location < separatorRange.location && $0.range.upperBound > separatorRange.upperBound }, text)
+        }
+    }
+
     func testMailAddressesAreLinked() {
         let cases: [(String, [String])] = [
             ("write to first.last+tag@mail.example.com.", ["first.last+tag@mail.example.com"]),
@@ -112,6 +144,19 @@ final class LinkScannerTests: XCTestCase {
             ("mailto:john@example.com?subject=hi.", ["mailto:john@example.com?subject=hi"]),
             ("@example.com", []),
             ("john@https://example.com", ["https://example.com"]),
+        ]
+        for (text, expected) in cases { XCTAssertEqual(scanned(text), expected, text) }
+    }
+
+    func testMailNamesThatStartLikeADomainAreLinkedWhole() {
+        let cases: [(String, [String])] = [
+            ("write to jet.li+news@example.com.", ["jet.li+news@example.com"]),
+            ("example.com%tag&co@example.org", ["example.com%tag&co@example.org"]),
+            ("詳見jet.li+news@example.com", ["jet.li+news@example.com"]),
+            ("example.com,jet.li+news@example.com", ["example.com", "jet.li+news@example.com"]),
+            ("example.com+soon", ["example.com"]),
+            ("example.com+john@example", ["example.com"]),
+            ("example.com#john@example.org", ["example.com#john@example.org"]),
         ]
         for (text, expected) in cases { XCTAssertEqual(scanned(text), expected, text) }
     }
@@ -131,6 +176,13 @@ final class LinkScannerTests: XCTestCase {
         XCTAssertEqual(scanned("mailto:john#tag@example.com?subject=hi.test"), [])
         XCTAssertEqual(scanned("MAILTO:john.com#tag@example.com https://example.com/#tag"), ["https://example.com/#tag"])
         XCTAssertEqual(scanned("mailto:#tag@example.com"), [])
+    }
+
+    func testPrefixedMailtoDoesNotMatchAsMailtoScheme() {
+        XCTAssertEqual(scanned("xmailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("notmailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("1mailto:john@example.com"), ["john@example.com"])
+        XCTAssertEqual(scanned("(mailto:john@example.com)"), ["mailto:john@example.com"])
     }
 
     func testInvalidMailtoKeepsAdjacentLinksOutsideItsBrackets() {
@@ -174,7 +226,7 @@ final class LinkScannerTests: XCTestCase {
     }
 
     func testLongHostileTextScansInLinearTime() {
-        for piece in ["a.", "(", "https://a(", "a@", "://", "https://a)", "a.com/", "@a.com", "mailto:", "a&", "www.", "-"] {
+        for piece in ["a.", "(", "https://a(", "a@", "://", "https://a)", "a.com/", "@a.com", "mailto:", "a&", "a.com+", "a.com+@", "www.", "-"] {
             func seconds(_ count: Int) -> Double {
                 let units = Array(String(repeating: piece, count: count).utf16)
                 let started = ProcessInfo.processInfo.systemUptime

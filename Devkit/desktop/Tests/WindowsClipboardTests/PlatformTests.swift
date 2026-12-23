@@ -33,12 +33,18 @@ final class PlatformTests: XCTestCase {
     func testServicesWithoutAWindowsVersionComeFromTheInstalledPlatform() {
         let base = Platform.current
         let platform = WindowsPlatform(FakeOwner())
-        XCTAssertTrue(platform.mediaControls === base.mediaControls)
         XCTAssertTrue(platform.location === base.location)
         XCTAssertTrue(platform.userVerification === base.userVerification)
         XCTAssertTrue(platform.mapSnapshots === base.mapSnapshots)
+        XCTAssertTrue(platform.formulaFonts === base.formulaFonts)
         XCTAssertEqual(platform.biometricsAvailable, base.biometricsAvailable)
         XCTAssertEqual(platform.distanceString(meters: 1_500), base.distanceString(meters: 1_500))
+    }
+
+    func testIdleTimeComesFromTheReadings() {
+        let input = WindowsPlatform(FakeOwner(), idle: { 90 }).input
+        XCTAssertEqual(input.idleTime, 90)
+        XCTAssertEqual(input.interactionIdleTime, 90)
     }
 
     func testWorkspaceSelectsFilesInSameFolderAndFallsBackToOpeningFolderOnce() {
@@ -61,6 +67,17 @@ final class PlatformTests: XCTestCase {
         accept = false
         workspace.activateFileViewerSelecting([first, second])
         XCTAssertEqual(opened, [first.standardizedFileURL.deletingLastPathComponent().path])
+    }
+
+    func testDrivePathDoesNotAdvertiseURL() {
+        let owner = FakeOwner()
+        let board = WindowsPlatform(owner).pasteboard
+        let path = #"C:\Users\A\report.txt"#
+        XCTAssertTrue(Clipboard(owner).copy(path))
+        XCTAssertEqual(board.types, [.string])
+        XCTAssertEqual(board.availableType(from: [.url, .string]), .string)
+        XCTAssertNil(board.string(forType: .url))
+        XCTAssertEqual(board.string(forType: .string), path)
     }
 
     func testFormatPriorityAndOwnershipChange() throws {

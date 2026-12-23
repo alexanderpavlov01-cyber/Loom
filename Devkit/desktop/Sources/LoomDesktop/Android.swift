@@ -26,7 +26,7 @@ private func syncField(_ field: Field?, restart: Bool) {
     var flags: UInt32 = 0
     if Field.multiline(element) { flags |= 1 }
     if element.kind == .searchField { flags |= 2 }
-    if element.style.secure { flags |= 4 }
+    if element.style.secure || KeyEntry.holds(element) { flags |= 4 }
     if element.style.onTap != nil || element.kind == .searchField { flags |= 8 }
     if screen?.hasMultipleFields == true { flags |= 16 }
     let sel = field.editor.utf16Selection
@@ -94,17 +94,28 @@ public func frame(_ width: Float, _ height: Float, _ scale: Float, _ time: Doubl
 }
 
 @_cdecl("loom_android_tap")
-public func tap(_ x: Float, _ y: Float) {
+public func tap(_ x: Float, _ y: Float, _ clicks: UInt32) {
     let point = CGPoint(x: Double(x), y: Double(y))
-    screen?.down(point, button: 0, clicks: 1, modifiers: 0)
-    screen?.up(point, button: 0, clicks: 1, modifiers: 0)
+    screen?.down(point, button: 0, clicks: Int(clicks), modifiers: 0)
+    screen?.up(point, button: 0, clicks: Int(clicks), modifiers: 0)
     screen?.exit()
 }
 
+@_cdecl("loom_android_hold_delay")
+public func holdDelay(_ x: Float, _ y: Float) -> Double {
+    screen?.holdDelay(CGPoint(x: Double(x), y: Double(y))) ?? -1
+}
+
+@_cdecl("loom_android_hold")
+public func hold(_ x: Float, _ y: Float) {
+    screen?.hold(CGPoint(x: Double(x), y: Double(y)))
+}
+
 @_cdecl("loom_android_scroll")
-public func scroll(_ x: Float, _ y: Float, _ dy: Float) {
-    screen?.scroll(CGPoint(x: Double(x), y: Double(y)), dx: 0, dy: Double(dy), precise: true)
+public func scroll(_ x: Float, _ y: Float, _ dx: Float, _ dy: Float) -> Bool {
+    let moved = screen?.scroll(CGPoint(x: Double(x), y: Double(y)), dx: Double(dx), dy: Double(dy), precise: true) ?? false
     screen?.exit()
+    return moved
 }
 
 @_cdecl("loom_android_back")

@@ -38,6 +38,9 @@ final class Screen: LoomRuntimeDelegate {
     private var pressing: Element?
     private var passed = false
     private var selecting = false
+    private var pressClicks = 1
+    private var hoveredRows = 0
+    private var composed: (text: String, session: UInt64)?
     private var selectingText = false
     private var clearing = false
     private var traced = ""
@@ -45,14 +48,17 @@ final class Screen: LoomRuntimeDelegate {
     private let tooltips: Tooltips
     private static var sessions: UInt32 = 0
     private var scrollRouter = ScrollRouter()
+    private var pageSettles: [ObjectIdentifier: () -> Void] = [:]
     private var shown = false
     struct Described: Hashable { let id: UInt64, part: UInt32 }
     var described: [Described: Access.Node] = [:]
     private let loadMore = LoomLoadMoreTracker()
+    private var unrevealed: Element?
     private var nested: [String: Screen] = [:]
     private weak var parent: Screen?
     private weak var hoveredChild: Screen?
     private weak var pressedChild: Screen?
+    private weak var draggedChild: Screen?
     private var placement = Affine()
     var embedded: ((String) -> Screen?)?
     var emitted: ((String, [Value]) -> Bool)?
@@ -68,14 +74,15 @@ final class Screen: LoomRuntimeDelegate {
     private var runtime: LoomRuntime { session.runtime }
 
     init(_ options: Options, state extra: [String: Value] = [:], host: ScreenLibraries? = nil) throws {
+        guard let screenURL = options.screen else { throw Failure(Options.usage) }
         let prelude = try Prelude.cached(options.prelude)
         let scenario = try Scenario(options.mock, name: options.scenario)
         theme = try Palette(file: options.theme, name: options.resolvedTheme(mockTheme: scenario.theme))
         images = try Images(icons: options.icons, media: options.media)
         environment = try Environment(options.strings)
         for (key, value) in scenario.strings { environment.strings[key] = value.text }
-        let source = try String(contentsOf: options.screen, encoding: .utf8)
-        let file = options.screen.standardizedFileURL.resolvingSymlinksInPath()
+        let source = try String(contentsOf: screenURL, encoding: .utf8)
+        let file = screenURL.standardizedFileURL.resolvingSymlinksInPath()
         let folder = file.deletingLastPathComponent()
         do {
             document = try LoomCompiler.compile(source, prelude: prelude.text.isEmpty ? nil : prelude.text, libraries: prelude.libraries,
@@ -95,7 +102,7 @@ final class Screen: LoomRuntimeDelegate {
         rightToLeft = scenario.rightToLeft
         updates = scenario.update
         shade = options.background ?? document.meta["background"]?.asString
-        title = options.title ?? (document.title.isEmpty ? options.screen.deletingPathExtension().lastPathComponent : document.title)
+        title = options.title ?? (document.title.isEmpty ? screenURL.deletingPathExtension().lastPathComponent : document.title)
         initialSize = options.size ?? CGSize(width: scenario.width ?? 420, height: scenario.height ?? 700)
         size = initialSize
         dress(nil)
@@ -180,27 +187,38 @@ final class Screen: LoomRuntimeDelegate {
         session.engine.scale = CGFloat(scale)
         for (name, value) in updates { runtime.set(name, value) }
         updates = [:]
-        let rowGeneration = session.rowGeneration
-        session.keptElements = [painter.field?.element, painter.selection?.element, pinched, painter.pressed, drag, gesture?.element, hoverTarget].compactMap { $0 } + dropTargets
+        session.keptElements = keptElements
         var root = session.layout(in: size)
+        if let e = unrevealed {
+            unrevealed = nil
+            if e === painter.field?.element {
+                reveal(e, pages: false)
+                root = session.layout(in: size)
+            }
+        }
         for _ in 0..<4 {
             let appeared = session.runAppearanceHandlers(), measured = measure()
             guard appeared || measured else { break }
             root = session.layout(in: size)
         }
-        if let e = drag, e.kind == .colorPicker, (e.parent == nil && e !== root) || e.style.disabled || isBusy(e) { drag = nil }
+        if let e = drag, (e.parent == nil && e !== root) || e.style.disabled || isBusy(e),
+           e.kind == .colorPicker || Painter.KnobSlider(e) != nil { drag = nil }
         if let pressed = painter.pressed, pressed.kind == .button, pressed.style.disabled {
             cancelLongPress()
             painter.pressed = nil
             buttonPressCancelled = true
         }
-        if let pointer, session.rowGeneration != rowGeneration { hover(pointer) }
+        if let e = painter.presses.target, e.style.disabled || isBusy(e) { painter.presses.end(at: time) }
+        if hoveredRows != session.rowGeneration {
+            hoveredRows = session.rowGeneration
+            if let pointer { hover(pointer) }
+        }
         if let selection = painter.selection {
             let e = selection.element
             if e?.parent == nil && e !== root || e?.style.selectable != true || e.map({ type.placed($0).text }) != selection.text { painter.selection = nil }
         }
         if let field = painter.field {
-            if field.element?.style.disabled == true || !fieldIsVisible(field.element) {
+            if field.element.map(Field.opens) == false || !fieldIsVisible(field.element) {
                 focus(nil)
             } else if field.sync() {
                 onFieldSync?(field, false)
@@ -209,6 +227,7 @@ final class Screen: LoomRuntimeDelegate {
         let tokens = document.meta["tokensState"]?.asString.flatMap { runtime.value(of: $0) }
         if tokens != tokenState { dress(tokens) }
         painter.time = time
+        painter.reducesMotion = reducesMotion
         let wake = painter.paint(root, size: size, background: background, on: canvas)
         if parent == nil, let tip = tooltip { painter.paint(tooltip: tip.text, at: tip.at, in: size, on: canvas) }
         if let child = hoveredChild, !nested.values.contains(where: { $0 === child }) {
@@ -221,6 +240,10 @@ final class Screen: LoomRuntimeDelegate {
         loadMore.check(runtime) { _ = runtime.handle("loadMore", [.string($0)]) }
         let due = clock.next.map { max(0, $0 - time) }
         if let next = [wake, due].compactMap({ $0 }).min() { loom_host_wake(next) }
+    }
+
+    private var keptElements: [Element] {
+        [painter.field?.element, painter.selection?.element, pinched, painter.pressed, drag, gesture?.element, hoverTarget].compactMap { $0 } + dropTargets
     }
 
     private func measure() -> Bool {
@@ -275,21 +298,36 @@ final class Screen: LoomRuntimeDelegate {
         return found
     }
 
-    private func hit(_ e: Element, _ p: CGPoint, _ match: (Element, CGPoint) -> Bool) -> (element: Element, local: CGPoint)? {
-        let s = e.style
-        if s.hidden { return nil }
-        if e.kind.isTransparent {
-            for c in Painter.children(e).reversed() { if let found = hit(c, p, match) { return found } }
-            return nil
+    private func hitChildren(_ e: Element, _ p: CGPoint, _ match: (Element, CGPoint) -> Bool) -> (element: Element, local: CGPoint)? {
+        var found: (element: Element, local: CGPoint)?
+        painter.forEachShown(e, backwards: true) { child, look in
+            found = hit(child, look, p, match)
+            return found == nil
         }
-        guard let back = Painter.pose(e).inverse else { return nil }
-        let local = back.apply(p)
-        let inside = CGRect(origin: .zero, size: e.frame.size).contains(local)
-        if !inside && (e.kind.isScroll || s.clip) { return nil }
-        let within = e.kind.isScroll ? CGPoint(x: local.x + e.scrollOffset.x, y: local.y + e.scrollOffset.y) : local
-        for c in Painter.children(e).reversed() { if let found = hit(c, within, match) { return found } }
+        return found
+    }
+
+    private func hit(_ e: Element, _ p: CGPoint, _ match: (Element, CGPoint) -> Bool) -> (element: Element, local: CGPoint)? {
+        let look = painter.look(e)
+        return look.hidden ? nil : hit(e, look, p, match)
+    }
+
+    private func hit(_ e: Element, _ look: Look, _ p: CGPoint, _ match: (Element, CGPoint) -> Bool) -> (element: Element, local: CGPoint)? {
+        if e.kind.isTransparent { return hitChildren(e, p, match) }
+        let frame = e.frame, local: CGPoint
+        if look.moves(e) {
+            guard let back = Painter.pose(e).inverse else { return nil }
+            local = back.apply(p)
+        } else {
+            local = CGPoint(x: p.x.native - frame.origin.x.native, y: p.y.native - frame.origin.y.native)
+        }
+        let x = local.x.native, y = local.y.native
+        let inside = x >= 0 && y >= 0 && x < frame.size.width.native && y < frame.size.height.native
+        if !inside && look.bounded { return nil }
+        let within = e.kind.isScroll ? CGPoint(x: x + e.scrollOffset.x.native, y: y + e.scrollOffset.y.native) : local
+        if let found = hitChildren(e, within, match) { return found }
         guard inside else { return nil }
-        if s.roundHit {
+        if e.style.roundHit {
             let radius = min(e.frame.width, e.frame.height) / 2
             guard hypot(local.x - e.frame.width / 2, local.y - e.frame.height / 2) <= radius else { return nil }
         }
@@ -298,7 +336,7 @@ final class Screen: LoomRuntimeDelegate {
 
     static func interactive(_ e: Element) -> Bool {
         let s = e.style
-        if Field.takes(e) { return !s.disabled }
+        if Field.takes(e) { return Field.opens(e) }
         if e.kind == .colorPicker { return true }
         if s.disabled && s.onTap == nil { return false }
         switch e.kind {
@@ -365,7 +403,7 @@ final class Screen: LoomRuntimeDelegate {
         var firstText: (Element, CGPoint)?
         var name = ""
         let field = hit(runtime.root, p) { e, local in
-            if Field.takes(e), !e.style.disabled { return true }
+            if Field.takes(e), Field.opens(e) { return true }
             if firstText == nil, takesText(e) { firstText = (e, local) }
             if name.isEmpty { name = e.style.cursor }
             if name.isEmpty, e.kind == .chartPreview, !e.style.disabled { name = ChartState.of(e).cursor(at: local, in: e.frame.size) }
@@ -403,18 +441,30 @@ final class Screen: LoomRuntimeDelegate {
         loom_host_redraw()
     }
 
-    private func child(_ p: CGPoint) -> Screen? {
+    private func child(_ p: CGPoint, stoppingAt blocks: (Element) -> Bool = { Screen.interactive($0) || Screen.draggable($0) }) -> Screen? {
         guard !nested.isEmpty else { return nil }
-        return hit(p) { Self.interactive($0) || Self.draggable($0) || ($0.kind == .media && self.nested[Painter.source($0)] != nil) }.flatMap { nested[Painter.source($0.element)] }
+        return hit(p) { blocks($0) || ($0.kind == .media && self.nested[Painter.source($0)] != nil) }.flatMap { nested[Painter.source($0.element)] }
     }
 
     private func local(_ p: CGPoint) -> CGPoint { placement.inverse?.apply(parent?.placement.apply(p) ?? p) ?? p }
 
-    private func blur() {
+    private func preparePress(at p: CGPoint, button: UInt32) -> Bool {
+        pressedChild = child(p)
+        let childKeepsFocus = pressedChild.map { child in
+            child.painter.menu == nil && child.preparePress(at: child.local(p), button: button)
+        } ?? false
+        guard button == 0, runtime.declinesFocus, let (e, _) = hit(p, { e in
+            e.style.declinesFocus || Self.interactive(e) || e.kind.isScroll || e.kind == .list || e.kind == .hlist
+                || (e.kind == .media && self.nested[Painter.source(e)] != nil)
+        }) else { return childKeepsFocus }
+        return e.style.declinesFocus || (e.kind == .media && childKeepsFocus && nested[Painter.source(e)] === pressedChild)
+    }
+
+    private func blur(keepingFocus: Bool = false) {
         painter.selection = nil
         painter.menu = nil
-        focus(nil)
-        for child in nested.values { child.blur() }
+        if !keepingFocus { focus(nil) }
+        for child in nested.values { child.blur(keepingFocus: keepingFocus) }
     }
 
     func move(_ p: CGPoint, held: Bool, modifiers: UInt32 = 0) {
@@ -438,8 +488,12 @@ final class Screen: LoomRuntimeDelegate {
             if e.kind == .chartPreview { slideChart(e, p) } else { slide(e, p) }
         }
         if held, selecting, let field = painter.field, let e = field.element {
-            field.place(spot(e, field, p), extending: true)
-            reveal(field)
+            if KeyEntry.holds(e) {
+                if let local = window(e).inverse?.apply(p) { point("drag", e, at: local, modifiers: modifiers, wasFocused: true) }
+            } else {
+                field.place(spot(e, field, p), extending: true)
+                reveal(field)
+            }
         }
         if held, selectingText, var selection = painter.selection, let e = selection.element, let local = window(e).inverse?.apply(p),
            hypot(p.x - pressStart.x, p.y - pressStart.y) > 2 {
@@ -452,6 +506,9 @@ final class Screen: LoomRuntimeDelegate {
         }
         if held, abs(p.x - pressStart.x) > 2 || abs(p.y - pressStart.y) > 2 { cancelLongPress() }
         if held { pull(to: p, modifiers: modifiers) }
+        if let e = painter.presses.target {
+            if held { painter.presses.track(inside: hit(p, { $0 === e }) != nil, at: clock.now) } else { painter.presses.end(at: clock.now) }
+        }
         hover(p)
     }
 
@@ -469,6 +526,7 @@ final class Screen: LoomRuntimeDelegate {
         guard let values else { return }
         cancelLongPress()
         painter.pressed = nil
+        painter.presses.end(at: clock.now)
         runtime.perform(action: action, on: e, arguments: values)
     }
 
@@ -501,6 +559,7 @@ final class Screen: LoomRuntimeDelegate {
         hoveredChild?.exit()
         hoveredChild = nil
         scrollRouter.reset()
+        painter.presses.track(inside: false, at: clock.now)
         hover(nil)
     }
 
@@ -509,21 +568,23 @@ final class Screen: LoomRuntimeDelegate {
         longPress = nil
     }
 
-    func down(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32) {
+    func down(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32, keepingFocus: Bool? = nil) {
         tooltips.dismiss()
         if let menu = painter.menu {
             pressStart = p
-            if !menu.frame.contains(p) { painter.menu = nil }
+            if menu.frame.contains(p) { painter.menu?.pressedInside = true }
+            else { painter.menu = nil }
             return loom_host_redraw()
         }
         guard parent != nil || CGRect(origin: .zero, size: size).contains(p) else { return }
         pressedAt = p
-        pressedChild = child(p)
-        for other in nested.values where other !== pressedChild { other.blur() }
+        let keep = keepingFocus ?? preparePress(at: p, button: button)
+        func resign() { if !keep { focus(nil) } }
+        for other in nested.values where other !== pressedChild { other.blur(keepingFocus: keep) }
         if let pressedChild {
-            focus(nil)
+            resign()
             painter.selection = nil
-            return pressedChild.down(pressedChild.local(p), button: button, clicks: clicks, modifiers: modifiers)
+            return pressedChild.down(pressedChild.local(p), button: button, clicks: clicks, modifiers: modifiers, keepingFocus: keep)
         }
         hover(p)
         if button == 1 { return menu(p) }
@@ -533,6 +594,7 @@ final class Screen: LoomRuntimeDelegate {
         #endif
         cancelLongPress()
         buttonPressCancelled = false
+        painter.presses.end(at: clock.now)
         release(at: pressedPoint)
         pressedPoint = p
         pressStart = p
@@ -540,12 +602,12 @@ final class Screen: LoomRuntimeDelegate {
         pressedSpoiler = spoiler(at: p)
         if pressedSpoiler != nil {
             painter.selection = nil
-            return focus(nil)
+            return resign()
         }
-        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return focus(nil) }
+        if select(p, clicks: clicks, extending: modifiers & 1 != 0) { return resign() }
         if !selectingText, link(at: p) == nil { grab(at: p) }
         guard let (e, local) = hit(p, Self.interactive) else {
-            focus(nil)
+            resign()
             return
         }
         if e.kind == .colorPicker {
@@ -557,7 +619,16 @@ final class Screen: LoomRuntimeDelegate {
         if Field.takes(e) || [.slider, .stepSlider, .segments, .toggle, .chartPreview].contains(e.kind) { gesture = nil }
         clearing = clears(e, at: local)
         if clearing { return }
+        if KeyEntry.holds(e) {
+            let wasFocused = painter.field?.element === e
+            guard !keep || wasFocused else { return }
+            focus(e)
+            selecting = true
+            pressClicks = clicks
+            return point("click", e, at: local, modifiers: modifiers, wasFocused: wasFocused)
+        }
         if Field.takes(e) {
+            guard !keep || painter.field?.element === e else { return }
             focus(e, notify: false)
             if let field = painter.field {
                 settle(field)
@@ -577,8 +648,12 @@ final class Screen: LoomRuntimeDelegate {
             }
             return
         }
-        focus(nil)
+        resign()
         if e.kind == .slider || e.kind == .stepSlider {
+            if clicks == 2, !e.style.disabled, Painter.KnobSlider(e) != nil {
+                change(e, .double(e.style.origin ?? e.style.minValue))
+                return
+            }
             drag = e
             slide(e, p)
             return
@@ -596,6 +671,7 @@ final class Screen: LoomRuntimeDelegate {
             }
             return
         }
+        if !selectingText, link(at: p) == nil { painter.presses.begin(e, at: clock.now, reducesMotion: reducesMotion) }
         if e.style.onPress != nil {
             pressing = e
             press(e, true, at: p)
@@ -611,9 +687,15 @@ final class Screen: LoomRuntimeDelegate {
         if e.style.tapOnPress { activate(e, local, p, modifiers) }
     }
 
+    private var reducesMotion: Bool { runtime.value(of: "env.reduceMotion")?.isTruthy == true || LoomStandardLibrary.reduceMotion }
+
     func up(_ p: CGPoint, button: UInt32, clicks: Int, modifiers: UInt32) {
+        if button == 0, painter.presses.target != nil {
+            painter.presses.end(at: clock.now)
+            loom_host_redraw()
+        }
         if let menu = painter.menu {
-            if menu.frame.contains(pressStart) || hypot(p.x - pressStart.x, p.y - pressStart.y) > 4, let command = menu.command(at: p) { choose(command) }
+            if menu.pressedInside || hypot(p.x - pressStart.x, p.y - pressStart.y) > 4, let command = menu.command(at: p) { choose(command) }
             return
         }
         if let child = pressedChild {
@@ -627,6 +709,7 @@ final class Screen: LoomRuntimeDelegate {
         }
         selecting = false
         selectingText = false
+        if button == 0, let e = drag, Painter.KnobSlider(e) != nil { slide(e, p) }
         drag = nil
         loom_host_redraw()
         guard button == 0 else { return }
@@ -726,7 +809,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     private func chip(_ e: Element, _ p: CGPoint) -> Int? {
-        type.chips(ChartState.of(e).data.series.map(\.name), width: e.frame.width).frames.firstIndex { $0.contains(p) }
+        ChartLegendLayout.hit(at: p, frames: type.chips(ChartState.of(e).data.series.map(\.name), width: e.frame.width).frames)
     }
 
     private func toggleSeries(_ e: Element, _ index: Int, alone: Bool) {
@@ -792,6 +875,13 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func dragFiles(to p: CGPoint?) {
+        let under = p.flatMap { point in child(point) { Self.interactive($0) || Self.takesFiles($0) } }
+        if draggedChild !== under { draggedChild?.dragFiles(to: nil) }
+        draggedChild = under
+        if let under, let p {
+            under.files = files
+            under.dragFiles(to: under.local(p))
+        }
         var chain: [Element] = [], next = p.flatMap { hit($0, Self.takesFiles)?.element }
         while let e = next {
             if Self.takesFiles(e) { chain.append(e) }
@@ -809,12 +899,16 @@ final class Screen: LoomRuntimeDelegate {
         loom_host_redraw()
     }
 
-    func dropFiles(at p: CGPoint) {
+    @discardableResult
+    func dropFiles(at p: CGPoint) -> Bool {
         dragFiles(to: p)
-        if let e = hit(p, { Self.takesFiles($0) && $0.style.onDrop != nil })?.element, let action = e.style.onDrop {
+        var dropped = draggedChild.map { $0.dropFiles(at: $0.local(p)) } ?? false
+        if !dropped, let e = hit(p, { Self.takesFiles($0) && $0.style.onDrop != nil })?.element, let action = e.style.onDrop {
             runtime.perform(action: action, on: e, arguments: [DropKinds.list(DropKinds.files), .list(files.map { .string($0) }), .string(""), .string("")])
+            dropped = true
         }
         dragFiles(to: nil)
+        return dropped
     }
 
     private func slide(_ e: Element, _ p: CGPoint) {
@@ -825,6 +919,11 @@ final class Screen: LoomRuntimeDelegate {
             return
         }
         let s = e.style
+        if let slider = Painter.KnobSlider(e) {
+            let f = max(0, min(1, Double((local.x - slider.track.minX) / slider.track.width)))
+            change(e, .double(s.minValue + f * (s.maxValue - s.minValue)))
+            return
+        }
         let fraction: CGFloat
         if s.vertical {
             let travel = e.frame.height - s.padding.top - s.padding.bottom - 16
@@ -841,8 +940,26 @@ final class Screen: LoomRuntimeDelegate {
         }
     }
 
+    func holdDelay(_ p: CGPoint) -> Double? {
+        if painter.menu != nil { return nil }
+        if let child = child(p) { return child.holdDelay(child.local(p)) }
+        if !onLink(p), let e = hit(p, Self.interactive)?.element, e.style.onLongPress != nil { return e.style.longPressDelay ?? 0.35 }
+        return hit(p, { $0.style.onMenu != nil || Field.takes($0) && !$0.style.disabled })?.element.style.onMenu == nil ? nil : 0.5
+    }
+
+    func hold(_ p: CGPoint) {
+        if let child = child(p) { return child.hold(child.local(p)) }
+        guard !onLink(p), let e = hit(p, Self.interactive)?.element, let action = e.style.onLongPress else { return menu(p) }
+        runtime.perform(action: action, on: e, directInput: true)
+        loom_host_redraw()
+    }
+
+    private func onLink(_ p: CGPoint) -> Bool {
+        hit(p, Self.enabledText).flatMap({ link($0.element, at: $0.local) }) != nil
+    }
+
     private func menu(_ p: CGPoint) {
-        guard let (e, local) = hit(p, { $0.style.onMenu != nil || Field.takes($0) && !$0.style.disabled }) else { return }
+        guard let (e, local) = hit(p, { $0.style.onMenu != nil || Field.takes($0) && !KeyEntry.holds($0) && !$0.style.disabled }) else { return }
         guard let action = e.style.onMenu else { return editMenu(e, p) }
         var arguments: [Value] = []
         if e.style.menuPoint {
@@ -888,12 +1005,16 @@ final class Screen: LoomRuntimeDelegate {
         }
     }
 
-    func scroll(_ p: CGPoint, dx: Double, dy: Double, precise: Bool) {
+    @discardableResult
+    func scroll(_ p: CGPoint, dx: Double, dy: Double, precise: Bool) -> Bool {
         tooltips.dismiss()
-        if painter.menu != nil { return }
-        if let child = child(p) { return child.scroll(child.local(p), dx: dx, dy: dy, precise: precise) }
-        if let (e, local) = hit(runtime.root, p, { e, _ in e.style.onScroll != nil && !e.style.disabled }), let action = e.style.onScroll {
+        if painter.menu != nil { return true }
+        if let child = child(p), child.scroll(child.local(p), dx: dx, dy: dy, precise: precise) { return true }
+        if runtime.hasSwallowsScroll, let top = hit(runtime.root, p, { _, _ in true })?.element, Self.chain(top).contains(where: { $0.style.swallowsScroll }) { return true }
+        if let (e, local) = hit(runtime.root, p, { e, _ in e.style.onScroll != nil && !e.style.disabled }), let action = e.style.onScroll, !yieldsToScroll(e, at: p) {
             runtime.perform(action: action, on: e, arguments: [.double(dx), .double(dy), .string("changed"), .bool(false), .double(Double(local.x)), .double(Double(local.y)), .double(clock.now), .bool(precise), Self.modifiers(0), .bool(false), .string("")])
+            hoverAfterScroll(p)
+            return true
         }
         var targets: [ScrollTarget] = []
         var elements: [String: Element] = [:]
@@ -903,7 +1024,7 @@ final class Screen: LoomRuntimeDelegate {
                 let id = String(describing: ObjectIdentifier(e))
                 targets.append(ScrollTarget(id: id, axis: .vertical, offset: Double(e.scrollOffset.y), maxOffset: Double(max(0, e.maxScrollOffset))))
                 elements[id] = e
-            } else if e.kind == .hscroll {
+            } else if e.kind == .hscroll, !(e.isPager && e.style.disabled) {
                 let id = String(describing: ObjectIdentifier(e))
                 var target = ScrollTarget(id: id, axis: .horizontal, offset: Double(e.scrollOffset.x), maxOffset: Double(max(0, e.contentSize.width - e.frame.width)))
                 target.mapsVerticalWheel = !e.isPager && !e.style.stripWheel
@@ -932,19 +1053,36 @@ final class Screen: LoomRuntimeDelegate {
                 e.scrollOffset.y = CGFloat(step.newOffset)
                 e.sticksToBottom = e.scrollOffset.y >= e.maxScrollOffset - 0.5
                 painter.scrolled = (e, painter.time)
+            } else if e.isPager {
+                swipe(e, to: CGFloat(step.newOffset))
             } else {
                 e.scrollOffset.x = CGFloat(step.newOffset)
             }
         }
-        hover(p)
+        hoverAfterScroll(p)
+        return !result.steps.isEmpty
+    }
+
+    private func hoverAfterScroll(_ p: CGPoint) {
+        let under = child(p)
+        if hoveredChild !== under {
+            hoveredChild?.exit()
+            hoveredChild = nil
+        }
+        hover(under == nil ? p : nil)
     }
 
     enum Pinch: UInt32 { case began, changed, ended, cancelled }
 
     func pinch(_ p: CGPoint, by magnification: Double, _ phase: Pinch) {
         if phase == .began {
-            pinchedChild = child(p)
-            pinched = pinchedChild == nil && runtime.pinchHandlers ? magnified(at: p) : nil
+            if let target = pointerMagnifier {
+                pinchedChild = pressedChild
+                pinched = pinchedChild == nil ? target : nil
+            } else {
+                pinchedChild = child(p)
+                pinched = pinchedChild == nil && runtime.pinchHandlers ? magnified(at: p) : nil
+            }
         }
         let over = phase == .ended || phase == .cancelled
         defer { if over { (pinched, pinchedChild) = (nil, nil) } }
@@ -954,10 +1092,65 @@ final class Screen: LoomRuntimeDelegate {
         loom_host_redraw()
     }
 
+    private var pointerMagnifier: Element? {
+        if let pressedChild { return pressedChild.pointerMagnifier }
+        for case let e? in [gesture?.element, pressing] where !e.style.disabled && !isBusy(e) && e.style.onMagnify != nil {
+            return e
+        }
+        return nil
+    }
+
     private func magnified(at p: CGPoint) -> Element? {
-        if let pressing, pressing.style.onMagnify != nil { return pressing }
         guard let e = hit(p, { $0.style.onMagnify != nil && !$0.style.disabled })?.element, !yields(e, at: p) else { return nil }
         return e
+    }
+
+    private func swipe(_ pager: Element, to x: CGFloat) {
+        let width = pager.frame.width - pager.style.padding.horizontal
+        guard width > 0 else { return }
+        let selected = pager.selectedPage
+        let delta = x - LayoutEngine.pagerRest(pager, page: selected, width: width)
+        let offset = max(-width, min(width, pager.rightToLeft ? delta : -delta))
+        pager.pagerOffset = offset
+        pager.pagerKeep = offset > 0 ? selected - 1 : offset < 0 ? selected + 1 : -1
+        pager.scrollOffset.x = LayoutEngine.pagerScroll(pager, page: selected, offset: offset, width: width)
+        firePage(pager, position: CGFloat(selected) - offset / width, animated: false)
+        let id = ObjectIdentifier(pager)
+        pageSettles[id]?()
+        pageSettles[id] = clock.schedule(scrollRouter.gestureTimeout) { [weak self, weak pager] in
+            self?.pageSettles[id] = nil
+            if let pager { self?.settlePage(pager, width: width) }
+        }
+    }
+
+    private func settlePage(_ pager: Element, width: CGFloat) {
+        guard pager.parent != nil || pager === runtime.root else { return }
+        let selected = pager.selectedPage, offset = pager.pagerOffset
+        let step = abs(offset) <= width / 2 ? 0 : offset > 0 ? -1 : 1
+        let target = max(0, min(selected + step, pager.pageCount - 1))
+        pager.pagerOffset = 0
+        pager.scrollOffset.x = LayoutEngine.pagerRest(pager, page: selected, width: width)
+        if target != selected {
+            if pager.style.binding != nil {
+                runtime.writeBinding(pager, .int(target))
+            } else if let action = pager.style.onChange {
+                runtime.perform(action: action, on: pager, arguments: [.int(target)], directInput: true)
+            }
+            _ = session.layout(in: size)
+        }
+        firePage(pager, position: CGFloat(pager.selectedPage), animated: true)
+    }
+
+    private func firePage(_ pager: Element, position: CGFloat, animated: Bool) {
+        guard let action = pager.style.onPage else { return }
+        runtime.perform(action: action, on: pager, arguments: [.double(Double(position)), .bool(animated)])
+    }
+
+    private static func chain(_ e: Element) -> UnfoldFirstSequence<Element> { sequence(first: e) { $0.parent } }
+
+    private func yieldsToScroll(_ e: Element, at p: CGPoint) -> Bool {
+        guard e.style.yieldsToControls, let top = hit(runtime.root, p, { x, _ in x === e || x.kind.isScroll })?.element else { return false }
+        return !Self.chain(top).contains { $0 === e }
     }
 
     private func window(_ e: Element) -> Affine {
@@ -972,10 +1165,12 @@ final class Screen: LoomRuntimeDelegate {
 
     private func focus(_ e: Element?, notify: Bool = true) {
         guard e == nil ? painter.field != nil : painter.field?.element !== e else { return }
+        composed = nil
         painter.menu = nil
         if let old = painter.field {
             if old.editor.endSession().committed { save(old) }
             if let slot = focusedFieldSlot { runtime.set(slot: slot, .string("")) }
+            if let element = old.element, KeyEntry.holds(element) { report(element, KeyEntry.focus(false), directInput: false) }
             if let element = old.element, let action = element.style.onFocus {
                 runtime.perform(action: action, on: element, arguments: [.bool(false), .bool(false), .bool(true)])
             }
@@ -989,10 +1184,76 @@ final class Screen: LoomRuntimeDelegate {
             while let field = owner, field.style.id.isEmpty { owner = field.parent }
             runtime.set(slot: slot, .string(owner?.style.id ?? ""))
         }
+        if let e, KeyEntry.holds(e) { report(e, KeyEntry.focus(true), directInput: false) }
         if let e, let action = e.style.onFocus { runtime.perform(action: action, on: e, arguments: [.bool(true), .bool(true), .bool(true)]) }
         publish()
         if notify { onFieldSync?(painter.field, true) }
         loom_host_redraw()
+    }
+
+    private func report(_ e: Element, _ record: Value, directInput: Bool = true) {
+        if let action = e.style.onChange { runtime.perform(action: action, on: e, arguments: [record], directInput: directInput) }
+    }
+
+    private func settleEntry(_ e: Element) -> Bool {
+        if runtime.hasPendingChanges {
+            session.keptElements = keptElements
+            _ = session.layout(in: size)
+        }
+        return fieldIsVisible(e)
+    }
+
+    private func accepts(_ e: Element) -> Bool { settleEntry(e) && !e.style.disabled && !isBusy(e) }
+
+    private func enter(_ e: Element, _ record: Value) {
+        if accepts(e) { report(e, record) }
+        loom_host_redraw()
+    }
+
+    private func point(_ kind: String, _ e: Element, at local: CGPoint, modifiers: UInt32, wasFocused: Bool) {
+        enter(e, KeyEntry.pointer(kind, at: local, clicks: pressClicks, modifiers: modifiers, wasFocused: wasFocused))
+    }
+
+    private func entryKey(_ name: String, _ e: Element, modifiers: UInt32) {
+        switch name {
+        case "escape": focus(nil)
+        case "enter": if accepts(e) { submit(e, e.style.text) }
+        case "c", "x":
+            guard name == "c" ? settleEntry(e) : accepts(e) else { return }
+            let selected = KeyEntry(e).selected
+            guard !selected.isEmpty, Self.copy(selected) else { return }
+            if name == "x" { enter(e, KeyEntry.command("cut")) }
+        default: if let command = KeyEntry.command(name, modifiers: modifiers) { enter(e, command) }
+        }
+    }
+
+    private func imeEntry(_ session: UInt64) -> Element? {
+        guard let field = painter.field, field.editor.sessionID == session else { return nil }
+        return field.element.flatMap { KeyEntry.holds($0) ? $0 : nil }
+    }
+
+    private func imeEnter(_ e: Element, _ records: [Value]) -> Bool {
+        composed = nil
+        for record in records { enter(e, record) }
+        onFieldSync?(painter.field, false)
+        return true
+    }
+
+    private func imeAct(_ action: UInt32, _ e: Element) -> Bool {
+        let keys: [UInt32: String] = [101: "backspace", 102: "delete", 103: "left", 104: "right", 105: "home", 106: "end"]
+        switch action {
+        case 2, 3, 4, 6, 100:
+            entryKey("enter", e, modifiers: 0)
+            if action == 6 { focus(nil) }
+        case 5, 107: tab(back: false, selectAll: false)
+        case 7, 108: tab(back: true, selectAll: false)
+        case 109: focus(nil)
+        default:
+            guard let key = keys[action] else { return false }
+            entryKey(key, e, modifiers: 0)
+        }
+        onFieldSync?(painter.field, false)
+        return true
     }
 
     private func fieldIsVisible(_ e: Element?, forTab: Bool = false) -> Bool {
@@ -1139,7 +1400,7 @@ final class Screen: LoomRuntimeDelegate {
             top.blur()
             focus(e)
         }
-        if selectAll, let field = painter.field { edited(field) { $0.select(0..<$0.length) } }
+        if selectAll, let field = painter.field, !KeyEntry.holds(e) { edited(field) { $0.select(0..<$0.length) } }
         return true
     }
 
@@ -1166,21 +1427,32 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func imeSetComposingText(_ text: String, cursor: Int, session: UInt64) -> Bool {
+        if imeEntry(session) != nil {
+            composed = (text, session)
+            onFieldSync?(painter.field, false)
+            return true
+        }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         return finishImeEdit(field, field.editor.setComposingText(text, newCursorPosition: cursor, session: session))
     }
 
     func imeCommitText(_ text: String, cursor: Int, session: UInt64) -> Bool {
+        if let e = imeEntry(session) { return imeEnter(e, text.isEmpty ? [] : [KeyEntry.text("insert", text)]) }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         return finishImeEdit(field, field.editor.commitText(text, newCursorPosition: cursor, session: session))
     }
 
     func imeSetComposingRegion(start: Int, end: Int, session: UInt64) -> Bool {
+        guard imeEntry(session) == nil else { return false }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         return finishImeEdit(field, field.editor.setComposingRegion(utf16Start: start, utf16End: end, session: session))
     }
 
     func imeFinishComposingText(session: UInt64) -> Bool {
+        if let e = imeEntry(session) {
+            let text = composed?.session == session ? composed?.text ?? "" : ""
+            return imeEnter(e, text.isEmpty ? [] : [KeyEntry.text("insert", text)])
+        }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         return finishImeEdit(field, field.editor.finishComposingText(session: session))
     }
@@ -1191,11 +1463,13 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func imeReplaceText(start: Int, end: Int, text: String, cursor: Int, session: UInt64) -> Bool {
+        if let e = imeEntry(session) { return imeEnter(e, text.isEmpty ? [] : [KeyEntry.text("insert", text)]) }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         return finishImeEdit(field, field.editor.replaceText(utf16Start: start, utf16End: end, text: text, newCursorPosition: cursor, session: session))
     }
 
     func imeDeleteSurrounding(before: Int, after: Int, codePoints: Bool, session: UInt64) -> Bool {
+        if let e = imeEntry(session) { return imeEnter(e, (before > 0 ? [KeyEntry.command("deleteBackward")] : []) + (after > 0 ? [KeyEntry.command("deleteForward")] : [])) }
         guard let field = painter.field, field.element != nil, field.editor.sessionID == session else { return false }
         let result = codePoints
             ? field.editor.deleteSurroundingTextInCodePoints(beforeCodePoints: before, afterCodePoints: after, session: session)
@@ -1204,6 +1478,7 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     func imePerformAction(_ action: UInt32, session: UInt64) -> Bool {
+        if let e = imeEntry(session) { return imeAct(action, e) }
         guard let field = painter.field, let e = field.element, field.editor.sessionID == session else { return false }
         let edit = field.edit, selection = edit.selection
         func move(_ offset: Int) -> Bool {
@@ -1257,7 +1532,7 @@ final class Screen: LoomRuntimeDelegate {
 
     private func publish() {
         if painter.field == nil, parent != nil || nested.values.contains(where: \.editing) { return }
-        let e = painter.field?.element, edit = painter.field?.edit, secure = e.map(Field.secret) ?? false
+        let e = painter.field?.element, edit = painter.field?.edit, secure = e.map { Field.secret($0) || KeyEntry.holds($0) } ?? false
         let marked = edit?.marked, none = UInt32.max
         let caret = painter.field.flatMap { self.caret($0.session, $0.edit.selection) } ?? CGRect.zero
         loom_host_field(painter.field?.session ?? 0, secure ? "" : edit?.text ?? "", secure, UInt32(edit?.anchor ?? 0), UInt32(edit?.caret ?? 0),
@@ -1280,6 +1555,10 @@ final class Screen: LoomRuntimeDelegate {
         guard !Field.secret(e) || kind == 0 || kind == 4 else { return }
         tooltips.dismiss()
         painter.menu = nil
+        if KeyEntry.holds(e) {
+            if kind == 4 || kind == 0 && !text.isEmpty { enter(e, KeyEntry.text(kind == 4 ? "paste" : "insert", text)) }
+            return
+        }
         if kind == 4, e.kind == .codeField { return pasteCode(text, into: field, element: e) }
         edited(field) { edit in
             switch kind {
@@ -1295,6 +1574,7 @@ final class Screen: LoomRuntimeDelegate {
     func caret(_ session: UInt32, _ range: Range<Int>) -> CGRect? {
         if let owner = owner(session), owner !== self { return owner.caret(session, range) }
         guard let field = painter.field, field.session == session, let e = field.element else { return nil }
+        if KeyEntry.holds(e) { return window(e).then(placement).bounds(CGRect(origin: .zero, size: e.frame.size)) }
         let layout = FieldLayout(e, type, field: field, texts: painter.texts), area = layout.area
         var rect = layout.caret(range.lowerBound)
         guard e.kind != .codeField else { return window(e).then(placement).bounds(rect) }
@@ -1305,7 +1585,7 @@ final class Screen: LoomRuntimeDelegate {
 
     func index(_ session: UInt32, _ p: CGPoint) -> Int? {
         if let owner = owner(session), owner !== self { return owner.index(session, owner.placement.inverse?.apply(p) ?? p) }
-        guard let field = painter.field, field.session == session, let e = field.element else { return nil }
+        guard let field = painter.field, field.session == session, let e = field.element, !KeyEntry.holds(e) else { return nil }
         return spot(e, field, p).offset
     }
 
@@ -1313,6 +1593,7 @@ final class Screen: LoomRuntimeDelegate {
         hideTooltips()
         if painter.field == nil, let child = nested.values.first(where: \.editing) { return child.type(text) }
         guard let field = painter.field, !refuses(text, in: field) else { return }
+        if let e = field.element, KeyEntry.holds(e) { return enter(e, KeyEntry.text("paste", text)) }
         if let e = field.element, e.kind == .codeField { return pasteCode(text, into: field, element: e) }
         edited(field) { $0.replace(with: text) }
     }
@@ -1335,9 +1616,13 @@ final class Screen: LoomRuntimeDelegate {
     }
 
     static var copy: (String) -> Bool = { text in
-        Log.note("copied \(text.debugDescription)")
         loom_host_copy(text)
         return true
+    }
+
+    private static func copyVisible(_ text: String) -> Bool {
+        Log.note("copied \(text.debugDescription)")
+        return copy(text)
     }
 
     static let keys = ["enter", "backspace", "delete", "left", "right", "up", "down", "home", "end", "tab", "escape", "pageup", "pagedown", "a", "c", "x", "z", "space"]
@@ -1386,11 +1671,12 @@ final class Screen: LoomRuntimeDelegate {
             }
             return
         }
-        if name == "c", !editing, let text = selectedText { return _ = Self.copy(text) }
+        if name == "c", !editing, let text = selectedText { return _ = Self.copyVisible(text) }
         if painter.field == nil, let child = nested.values.first(where: \.editing) ?? hoveredChild { return child.key(name, modifiers: modifiers) }
         if let field = painter.field, let e = field.element, field.edit.marked == nil, let key = FieldTexts.key(e), pressed?(key, name, field.edit.selection) == true { return }
         if name == "tab" { return tab(back: extending) }
         guard let field = painter.field, let e = field.element else { return page(name) }
+        if KeyEntry.holds(e) { return entryKey(name, e, modifiers: modifiers) }
         let far = command && modifiers & 8 != 0
         if field.edit.marked != nil, name != "z" {
             edited(field) { if ["backspace", "escape"].contains(name) { $0.cancel() } else { $0.unmark() } }
@@ -1413,11 +1699,11 @@ final class Screen: LoomRuntimeDelegate {
         switch name {
         case "enter":
             if e.kind == .codeField || !e.style.secretField.isEmpty { return submit(e, edit.text) }
-            if let action = e.style.onTap {
+            if let action = e.style.onTap, modifiers & 5 == 0 || !Field.multiline(e) {
                 if !isBusy(e) { runtime.perform(action: action, on: e, arguments: [.string(edit.text)], directInput: true) }
                 return
             }
-            if e.style.lineLimit > 1 { edited(field) { $0.replace(with: "\n") } }
+            if Field.multiline(e) { edited(field) { $0.replace(with: "\n") } }
         case "backspace" where edit.length == 0 && e.kind == .textField && e.style.onRemove != nil:
             if let action = e.style.onRemove { runtime.perform(action: action, on: e, arguments: [.null]) }
         case "backspace": edited(field) { $0.replace(selection.isEmpty ? left()..<edit.caret : selection, with: "") }
@@ -1444,7 +1730,7 @@ final class Screen: LoomRuntimeDelegate {
         case "escape": escape(field)
         case "a": edited(field) { $0.select(0..<edit.length) }
         case "c", "x":
-            guard !Field.secret(e), !selection.isEmpty, Self.copy(edit.selected) else { return }
+            guard !Field.secret(e), !selection.isEmpty, Self.copyVisible(edit.selected) else { return }
             if name == "x" { edited(field) { $0.replace(selection, with: "") } }
         case "z": edited(field) { edit in
             if extending { edit.redo() } else { edit.revert() }
@@ -1456,11 +1742,12 @@ final class Screen: LoomRuntimeDelegate {
     private func tab(back: Bool, selectAll: Bool = true) {
         var fields: [Element] = []
         session.realizeAllRows(containing: Field.kinds)
-        forEachVisibleField(forTab: true) { if !$0.style.disabled { fields.append($0) } }
+        forEachVisibleField(forTab: true) { if !$0.style.disabled || $0 === painter.field?.element { fields.append($0) } }
         guard !fields.isEmpty else { return }
         let at = fields.firstIndex { $0 === painter.field?.element }
         focus(fields[((at ?? (back ? 0 : -1)) + (back ? -1 : 1) + fields.count) % fields.count])
-        if selectAll, let field = painter.field { edited(field) { $0.select(0..<$0.length) } }
+        unrevealed = painter.field?.element
+        if selectAll, let field = painter.field, let e = field.element, !KeyEntry.holds(e) { edited(field) { $0.select(0..<$0.length) } }
     }
 
     func accessNodes() -> [Access.Node] {
@@ -1500,6 +1787,7 @@ final class Screen: LoomRuntimeDelegate {
         case .focus:
             if Field.takes(e) { focus(e) }
         case .edit:
+            if KeyEntry.holds(e) { return enter(e, KeyEntry.text("set", value.isFinite ? String(value) : text)) }
             if !Field.takes(e) { return value.isFinite ? step(e, to: value) : () }
             focus(e)
             if let field = painter.field { edited(field) { $0.select(0..<$0.length); $0.replace(with: value.isFinite ? String(value) : text) } }
@@ -1523,11 +1811,11 @@ final class Screen: LoomRuntimeDelegate {
         }
     }
 
-    private func reveal(_ e: Element) {
+    private func reveal(_ e: Element, pages: Bool = true) {
         var parent = e.parent
         while let scroll = parent {
             defer { parent = scroll.parent }
-            guard scroll.kind.isScroll else { continue }
+            guard scroll.kind.isScroll, pages || !scroll.isPager else { continue }
             let frame = window(e).bounds(CGRect(origin: .zero, size: e.frame.size)), port = window(scroll).bounds(CGRect(origin: .zero, size: scroll.frame.size))
             func step(_ low: CGFloat, _ high: CGFloat, _ from: CGFloat, _ to: CGFloat) -> CGFloat { low < from ? low - from : high > to ? min(high - to, low - from) : 0 }
             if scroll.kind == .hscroll {
